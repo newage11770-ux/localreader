@@ -1,13 +1,20 @@
-# LocalReader Studio — Hugging Face Spaces & Cloud Docker Image (with Piper Neural Backup)
+# LocalReader Studio — Memory-Hardened Docker Image for Render Free (512 MB) & Cloud
 FROM python:3.11-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    MALLOC_ARENA_MAX=2 \
+    OMP_NUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    ORT_DISABLE_ALL_THREAD_SPINNING=1 \
     PORT=7860 \
     LOCALREADER_DOCKER=1 \
-    LOCALREADER_CONCURRENCY=6 \
-    LOCALREADER_CACHE_MB=350 \
+    LOCALREADER_CONCURRENCY=2 \
+    LOCALREADER_CACHE_MB=40 \
+    LOCALREADER_CACHE_MAX_ENTRIES=300 \
+    LOCALREADER_PIPER_IDLE_SEC=120 \
     LOCALREADER_PIPER_DIR=/app/models/piper \
     TMPDIR=/tmp \
     HOME=/home/user
@@ -17,7 +24,7 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends espeak-ng ca-certificates curl && \
     rm -rf /var/lib/apt/lists/*
 
-# Create non-root UID 1000 user required by Hugging Face Spaces
+# Create non-root UID 1000 user
 RUN useradd -m -u 1000 user
 
 WORKDIR /app
@@ -53,4 +60,4 @@ USER 1000
 
 EXPOSE 7860
 
-CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-7860}"]
+CMD ["sh", "-c", "uvicorn backend.main:app --host 0.0.0.0 --port ${PORT:-7860} --workers 1 --limit-concurrency 32"]

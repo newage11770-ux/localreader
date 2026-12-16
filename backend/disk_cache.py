@@ -40,12 +40,13 @@ class SharedDiskTTSCache:
         self,
         cache_dir: Path | None = None,
         max_bytes: int | None = None,
-        max_entries: int = 2000,
+        max_entries: int | None = None,
     ) -> None:
         self.cache_dir = cache_dir or _resolve_cache_dir()
-        mb_env = int(os.environ.get("LOCALREADER_CACHE_MB", "300"))
-        self.max_bytes = max_bytes if max_bytes is not None else max(32, mb_env) * 1024 * 1024
-        self.max_entries = max(50, max_entries)
+        mb_env = int(os.environ.get("LOCALREADER_CACHE_MB", "40"))
+        entries_env = int(os.environ.get("LOCALREADER_CACHE_MAX_ENTRIES", "300"))
+        self.max_bytes = max_bytes if max_bytes is not None else max(8, mb_env) * 1024 * 1024
+        self.max_entries = max(25, max_entries if max_entries is not None else entries_env)
         self._lock = threading.Lock()
         self.hits = 0
         self.misses = 0

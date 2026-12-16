@@ -1,9 +1,13 @@
-"""Self-hosted Piper ONNX neural TTS backup engine (zero API limits, zero IP blocks)."""
+"""Self-hosted Piper ONNX neural TTS backup engine tuned for strict 512 MB RAM containers."""
 
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
+import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -55,18 +59,47 @@ _FEMALE_VOICE_HINTS = (
     "alba",
 )
 
+# Auto-unload ONNX model after short idle so container RSS returns to baseline (~65-80 MB)
+IDLE_UNLOAD_SECONDS = float(os.environ.get("LOCALREADER_PIPER_IDLE_SEC", "120"))
 
-def _import_piper_voice_cls():
-    """Import PiperVoice compatibly across piper-tts 1.2..1.9+."""
+
+def trim_process_memory() -> None:
+    """Run Python GC and nudge Linux glibc malloc_trim(0) to return freed pages to OS cgroup."""
+    gc.collect()
+    if os.name == "posix":
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            libc.malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _is_piper_package_installed() -> bool:
+    """Zero-RAM check via find_spec (never imports onnxruntime/numpy at server startup)."""
+    return (
+        importlib.util.find_spec("piper_tts") is not None
+        or importlib.util.find_spec("piper") is not None
+    )
+
+
+def _import_piper_symbols():
+    """Lazily import PiperVoice and PiperConfig only on first actual Piper synthesis."""
     for mod_name in ("piper_tts", "piper"):
         try:
             mod = __import__(mod_name, fromlist=["PiperVoice"])
-            cls = getattr(mod, "PiperVoice", None)
-            if cls is not None:
-                return cls
+            voice_cls = getattr(mod, "PiperVoice", None)
+            if voice_cls is None:
+                continue
+            cfg_cls = None
+            try:
+                cfg_mod = __import__(f"{mod_name}.config", fromlist=["PiperConfig"])
+                cfg_cls = getattr(cfg_mod, "PiperConfig", None)
+            except Exception:
+                pass
+            return voice_cls, cfg_cls
         except Exception:
             continue
-    return None
+    return None, None
 
 
 def _get_models_dir() -> Path:
@@ -79,16 +112,49 @@ def _get_models_dir() -> Path:
     return ROOT_DIR / "models" / "piper"
 
 
+def _build_low_mem_ort_session(onnx_path: Path):
+    """Create a strict low-memory single-thread ONNX Runtime CPU session for 512 MB RAM."""
+    import onnxruntime
+
+    opts = onnxruntime.SessionOptions()
+    opts.enable_cpu_mem_arena = False
+    opts.enable_mem_pattern = False
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    opts.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+    opts.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    try:
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    except Exception:
+        pass
+
+    return onnxruntime.InferenceSession(
+        str(onnx_path),
+        sess_options=opts,
+        providers=["CPUExecutionProvider"],
+    )
+
+
 class PiperBackupEngine:
-    """Thread-safe lazy loader & synthesizer for self-hosted Piper ONNX neural voices."""
+    """
+    Ultra-low-memory self-hosted Piper ONNX neural engine:
+    - Zero startup RAM overhead (lazy imports only on first use)
+    - Strict Semaphore(1) synthesis serialization
+    - At most 1 ONNX voice model resident in RAM at a time
+    - Automatic idle eviction + gc.collect() + glibc malloc_trim(0)
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._loaded: dict[str, Any] = {}
-        self._voice_cls = _import_piper_voice_cls()
+        self._synth_semaphore = asyncio.Semaphore(1)
+        self._current_model_name: str | None = None
+        self._current_voice: Any = None
+        self._unload_timer: threading.Timer | None = None
+        self._pkg_installed = _is_piper_package_installed()
 
     def available_models(self) -> list[dict[str, str]]:
-        if self._voice_cls is None:
+        if not self._pkg_installed:
             return []
         models_dir = _get_models_dir()
         if not models_dir.exists():
@@ -102,6 +168,9 @@ class PiperBackupEngine:
 
     def is_available(self) -> bool:
         return len(self.available_models()) > 0
+
+    def loaded_model_name(self) -> str | None:
+        return self._current_model_name
 
     def pick_model_for_voice(self, requested_voice: str) -> str | None:
         avail = self.available_models()
@@ -121,43 +190,84 @@ class PiperBackupEngine:
             return preferred
         return avail[0]["model"]
 
-    def _load_voice(self, model_name: str):
+    def _evict_locked(self) -> None:
+        if self._unload_timer is not None:
+            self._unload_timer.cancel()
+            self._unload_timer = None
+        if self._current_voice is not None:
+            self._current_voice = None
+            self._current_model_name = None
+            trim_process_memory()
+
+    def unload_now(self) -> None:
         with self._lock:
-            if model_name in self._loaded:
-                return self._loaded[model_name]
+            self._evict_locked()
 
-            if self._voice_cls is None:
-                raise RuntimeError("piper-tts package is not installed.")
+    def _schedule_idle_unload_locked(self) -> None:
+        if self._unload_timer is not None:
+            self._unload_timer.cancel()
+            self._unload_timer = None
+        if IDLE_UNLOAD_SECONDS > 0:
+            t = threading.Timer(IDLE_UNLOAD_SECONDS, self.unload_now)
+            t.daemon = True
+            t.start()
+            self._unload_timer = t
 
-            models_dir = _get_models_dir()
-            onnx_path = models_dir / f"{model_name}.onnx"
-            json_path = models_dir / f"{model_name}.onnx.json"
-            if not onnx_path.exists():
-                raise FileNotFoundError(f"Piper model missing: {onnx_path}")
+    def _load_voice_locked(self, model_name: str):
+        if self._current_model_name == model_name and self._current_voice is not None:
+            return self._current_voice
 
-            if json_path.exists():
-                voice = self._voice_cls.load(str(onnx_path), config_path=str(json_path))
-            else:
-                voice = self._voice_cls.load(str(onnx_path))
+        # Strictly evict any previously loaded model BEFORE allocating a new one
+        if self._current_voice is not None:
+            self._evict_locked()
 
-            self._loaded[model_name] = voice
-            return voice
+        voice_cls, cfg_cls = _import_piper_symbols()
+        if voice_cls is None:
+            raise RuntimeError("piper-tts package is not installed.")
+
+        models_dir = _get_models_dir()
+        onnx_path = models_dir / f"{model_name}.onnx"
+        json_path = models_dir / f"{model_name}.onnx.json"
+        if not onnx_path.exists():
+            raise FileNotFoundError(f"Piper model missing: {onnx_path}")
+
+        if cfg_cls is not None and json_path.exists():
+            config_dict = json.loads(json_path.read_text(encoding="utf-8"))
+            session = _build_low_mem_ort_session(onnx_path)
+            voice = voice_cls(
+                session=session,
+                config=cfg_cls.from_dict(config_dict),
+            )
+        elif json_path.exists():
+            voice = voice_cls.load(str(onnx_path), config_path=str(json_path))
+        else:
+            voice = voice_cls.load(str(onnx_path))
+
+        self._current_model_name = model_name
+        self._current_voice = voice
+        return voice
 
     def _synthesize_sync(self, text: str, model_name: str) -> tuple[bytes, list[dict[str, Any]]]:
-        voice = self._load_voice(model_name)
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            if hasattr(voice, "synthesize_wav"):
-                voice.synthesize_wav(text, wf)
-            else:
-                voice.synthesize(text, wf)
+        with self._lock:
+            voice = self._load_voice_locked(model_name)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                if hasattr(voice, "synthesize_wav"):
+                    voice.synthesize_wav(text, wf)
+                else:
+                    voice.synthesize(text, wf)
 
-        wav_bytes = buf.getvalue()
+            wav_bytes = buf.getvalue()
+            buf.close()
+            self._schedule_idle_unload_locked()
+
         if len(wav_bytes) <= 44:
             raise RuntimeError("Piper produced empty WAV audio.")
 
+        # Reclaim intermediate numpy/ONNX buffers right after each chunk
+        trim_process_memory()
+
         # Compute exact WAV duration for smooth character-weighted word boundaries
-        duration_ms = 0.0
         with wave.open(io.BytesIO(wav_bytes), "rb") as rf:
             sr = rf.getframerate() or 22050
             frames = rf.getnframes()
@@ -186,15 +296,16 @@ class PiperBackupEngine:
     async def synthesize(
         self, text: str, requested_voice: str
     ) -> tuple[bytes, list[dict[str, Any]], str]:
-        """Synthesize WAV audio + estimated WordBoundary timings on a worker thread."""
+        """Synthesize WAV audio + estimated WordBoundary timings serialized via Semaphore(1)."""
         model_name = self.pick_model_for_voice(requested_voice)
         if not model_name:
             raise RuntimeError("No self-hosted Piper ONNX voice models are installed.")
 
-        wav_bytes, boundaries = await asyncio.to_thread(
-            self._synthesize_sync, text, model_name
-        )
-        return wav_bytes, boundaries, model_name
+        async with self._synth_semaphore:
+            wav_bytes, boundaries = await asyncio.to_thread(
+                self._synthesize_sync, text, model_name
+            )
+            return wav_bytes, boundaries, model_name
 
 
 piper_backup = PiperBackupEngine()

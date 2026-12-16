@@ -127,9 +127,9 @@ class AudioBytesLRUCache:
             self._store.popitem(last=False)
 
 
-_CONCURRENCY = max(1, min(16, int(os.environ.get("LOCALREADER_CONCURRENCY", "4"))))
-_chunk_cache = ChunkLRUCache(max_items=64)
-_audio_bytes_cache = AudioBytesLRUCache(max_items=96)
+_CONCURRENCY = max(1, min(8, int(os.environ.get("LOCALREADER_CONCURRENCY", "2"))))
+_chunk_cache = ChunkLRUCache(max_items=20)
+_audio_bytes_cache = AudioBytesLRUCache(max_items=24)
 _chunk_synth_semaphore = asyncio.Semaphore(_CONCURRENCY)
 _voices_cache: dict[str, Any] = {"ts": 0.0, "data": None}
 _VOICES_TTL_SECONDS = 1800.0

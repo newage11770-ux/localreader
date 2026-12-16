@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import io
 import re
 from pathlib import Path
 from typing import Any
-
-from pypdf import PdfReader
 
 
 SUPPORTED_EXTENSIONS = {".pdf", ".txt", ".md", ".markdown"}
@@ -43,6 +42,8 @@ def extract_document(filename: str, content: bytes) -> dict[str, Any]:
 
     pages = 1
     if ext == ".pdf":
+        from pypdf import PdfReader
+
         reader = PdfReader(io.BytesIO(content))
         if reader.is_encrypted:
             try:
@@ -59,6 +60,9 @@ def extract_document(filename: str, content: bytes) -> dict[str, Any]:
             cleaned = _clean_pdf_page_text(raw_page)
             if cleaned:
                 page_texts.append(cleaned)
+
+        del reader
+        gc.collect()
 
         full_text = "\n\n".join(page_texts)
         if not full_text.strip():

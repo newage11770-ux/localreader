@@ -11,9 +11,6 @@ import socket
 import subprocess
 from typing import Any
 
-import qrcode
-from qrcode.image.svg import SvgPathImage
-
 
 VIRTUAL_ADAPTER_HINTS = (
     "vethernet",
@@ -194,6 +191,9 @@ def detect_local_ips() -> tuple[str, list[dict[str, str]]]:
 
 def generate_qr_svg(data: str) -> str:
     """Generate a crisp, responsive QR code SVG string."""
+    import qrcode
+    from qrcode.image.svg import SvgPathImage
+
     qr = qrcode.QRCode(
         version=None,
         error_correction=qrcode.constants.ERROR_CORRECT_M,
@@ -213,6 +213,8 @@ def generate_qr_svg(data: str) -> str:
 
 def generate_qr_png_bytes(data: str) -> bytes:
     """Generate a crisp high-resolution QR code PNG."""
+    import qrcode
+
     qr = qrcode.QRCode(
         version=None,
         error_correction=qrcode.constants.ERROR_CORRECT_M,

@@ -32,7 +32,7 @@ from .guardrails import (
 )
 from .network_utils import generate_qr_png_bytes, get_network_info
 from .pdf_extractor import extract_document
-from .piper_fallback import piper_backup
+from .piper_fallback import piper_backup, trim_process_memory
 from .tts_engine import (
     DEFAULT_VOICE,
     export_full_mp3,
@@ -153,14 +153,30 @@ app.add_middleware(
 )
 
 
+def _read_rss_mb() -> float | None:
+    """Read current process RSS in MB on Linux (/proc/self/status) for 512 MB monitoring."""
+    proc_status = Path("/proc/self/status")
+    if proc_status.exists():
+        try:
+            for line in proc_status.read_text(encoding="utf-8").splitlines():
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return round(kb / 1024.0, 1)
+        except Exception:
+            pass
+    return None
+
+
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "app": "LocalReader",
-        "version": "1.2.0",
+        "version": "1.2.1",
+        "rss_mb": _read_rss_mb(),
         "piper_backup_available": piper_backup.is_available(),
         "piper_models": [m["model"] for m in piper_backup.available_models()],
+        "piper_loaded_model": piper_backup.loaded_model_name(),
         "cache": shared_disk_cache.stats(),
         "limits": {
             "max_upload_mb": MAX_UPLOAD_MB,
@@ -286,6 +302,8 @@ async def tts_export(req: TTSExportRequest, request: Request) -> FileResponse:
     EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
     tmp_path = EXPORTS_DIR / f"export_{uuid.uuid4().hex}.mp3"
     tmp_path.write_bytes(mp3_bytes)
+    del mp3_bytes
+    trim_process_memory()
 
     return FileResponse(
         path=tmp_path,
@@ -307,11 +325,15 @@ async def extract_file(request: Request, file: UploadFile = File(...)) -> dict[s
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
     enforce_upload_size(len(content))
     try:
-        return extract_document(file.filename or "document.txt", content)
+        result = extract_document(file.filename or "document.txt", content)
+        return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to read file: {exc}") from exc
+    finally:
+        del content
+        trim_process_memory()
 
 
 @app.get("/api/network-info")
