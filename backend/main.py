@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import os
 import re
@@ -172,7 +173,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "app": "LocalReader",
-        "version": "1.2.1",
+        "version": "1.2.2",
         "rss_mb": _read_rss_mb(),
         "piper_backup_available": piper_backup.is_available(),
         "piper_models": [m["model"] for m in piper_backup.available_models()],
@@ -204,6 +205,11 @@ async def tts_chunk(req: TTSChunkRequest, request: Request) -> dict[str, Any]:
             "chunk_index": req.chunk_index,
             "voice": req.voice,
         }
+    except (TimeoutError, asyncio.TimeoutError) as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Server busy synthesizing audio — please retry in a moment.",
+        ) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

@@ -86,6 +86,7 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
     fontSizeLabel: $("font-size-label"),
     testSoundBtn: $("btn-test-sound"),
     clearTextBtn: $("btn-clear-text"),
+    offlineHelperNote: $("offline-helper-note"),
     // Paste fallback banner
     pasteBanner: $("paste-fallback-banner"),
     pasteBannerClose: $("paste-banner-close"),
@@ -240,13 +241,20 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
 
   // ==================== DOCUMENT MODEL & READING MODE RENDER ====================
 
+  function isPiperVoice(voiceId) {
+    return Boolean(voiceId && String(voiceId).startsWith("piper:"));
+  }
+
   function rebuildDocument(rawText, preservePosition = false) {
     const prevWordIdx = preservePosition ? engine.activeWordIndex : 0;
     const wasPlaying =
       preservePosition && (engine.state === "playing" || engine.state === "loading");
 
     state.text = rawText || "";
-    docModel = window.LocalReaderChunker.buildDocumentModel(state.text, state.skipMarkdown);
+    const compactChunks = state.engineMode === "online" && isPiperVoice(state.voice);
+    docModel = window.LocalReaderChunker.buildDocumentModel(state.text, state.skipMarkdown, {
+      compactChunks,
+    });
     engine.setDocument(docModel);
 
     renderReadingView();
@@ -386,6 +394,16 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
         others: data.others || [],
         online: data.online !== false,
       };
+      // Migrate any previously persisted medium Piper voice ID cleanly to the active low model (or default Andrew)
+      if (isPiperVoice(state.voice)) {
+        const allOnline = [...onlineVoices.pinned, ...onlineVoices.others];
+        if (!allOnline.some((v) => v.short_name === state.voice)) {
+          const fallbackPiper = onlineVoices.pinned.find((v) => isPiperVoice(v.short_name));
+          state.voice = fallbackPiper ? fallbackPiper.short_name : DEFAULT_VOICE;
+          engine.setOnlineVoice(state.voice);
+          saveState();
+        }
+      }
     } catch (_err) {
       onlineVoices = {
         pinned: [
@@ -1017,6 +1035,9 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
     els.engineOfflineBtn.classList.toggle("active", !isOnline);
     els.engineOnlineBtn.setAttribute("aria-pressed", String(isOnline));
     els.engineOfflineBtn.setAttribute("aria-pressed", String(!isOnline));
+    if (els.offlineHelperNote) {
+      els.offlineHelperNote.classList.toggle("hidden", isOnline);
+    }
     updateVoiceTriggerDisplay();
   }
 
@@ -1366,8 +1387,14 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
       const chosenId = opt.dataset.voiceId;
       if (state.engineMode === "online") {
         engine.unlockAudio();
+        const prevWasPiper = isPiperVoice(state.voice);
+        const nextIsPiper = isPiperVoice(chosenId);
         state.voice = chosenId;
         engine.setOnlineVoice(chosenId);
+        // Adapt chunk size cleanly between 120-145 chars (Piper CPU) and 320-720 chars (edge-tts)
+        if (prevWasPiper !== nextIsPiper && state.text && state.text.trim()) {
+          rebuildDocument(state.text, true);
+        }
       } else {
         state.offlineVoiceURI = chosenId;
         engine.setOfflineVoice(chosenId);

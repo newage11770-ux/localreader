@@ -17,6 +17,7 @@
   const PREFETCH_AHEAD = 1;
   const MAX_CACHE_ENTRIES = 60;
   const CHUNK_FETCH_TIMEOUT_MS = 22000;
+  const PIPER_FETCH_TIMEOUT_MS = 45000;
   const MAX_FETCH_RETRIES = 2;
 
   function buildChimeWavDataUri() {
@@ -724,6 +725,8 @@
     async _fetchChunkOnce(text, voice, chunkId, cancelSignal) {
       const attemptCtrl = new AbortController();
       let timedOut = false;
+      const isPiper = Boolean(voice && voice.startsWith("piper:"));
+      const timeoutMs = isPiper ? PIPER_FETCH_TIMEOUT_MS : CHUNK_FETCH_TIMEOUT_MS;
 
       const onCancel = () => attemptCtrl.abort();
       if (cancelSignal) {
@@ -738,7 +741,7 @@
       const timeoutId = setTimeout(() => {
         timedOut = true;
         attemptCtrl.abort();
-      }, CHUNK_FETCH_TIMEOUT_MS);
+      }, timeoutMs);
 
       try {
         const res = await fetch("/api/tts/chunk", {
@@ -759,13 +762,16 @@
             const errJson = await res.json();
             if (errJson && errJson.detail) detail = errJson.detail;
           } catch (_e) {}
-          throw new Error(detail);
+          const httpErr = new Error(detail);
+          httpErr.status = res.status;
+          httpErr.name = res.status === 504 ? "TimeoutError" : "HttpError";
+          throw httpErr;
         }
 
         return await res.json();
       } catch (err) {
         if (timedOut) {
-          const secs = Math.round(CHUNK_FETCH_TIMEOUT_MS / 1000);
+          const secs = Math.round(timeoutMs / 1000);
           const tErr = new Error(`Chunk synthesis timed out (${secs}s)`);
           tErr.name = "TimeoutError";
           throw tErr;
@@ -816,7 +822,7 @@
             (expectedSession === null || expectedSession === this.sessionId)
           ) {
             this._emitStatus(
-              `Retrying neural audio (${attempt + 1}/${MAX_FETCH_RETRIES + 1})...`,
+              `Server busy synthesizing — retrying (${attempt + 1}/${MAX_FETCH_RETRIES + 1})...`,
               "loading"
             );
           }
@@ -829,9 +835,13 @@
             if (cancelCtrl.signal.aborted || (err && err.name === "AbortError")) {
               throw err;
             }
+            // Don't burn retries on HTTP 429 rate limit
+            if (err && err.status === 429) {
+              throw err;
+            }
             lastErr = err;
             if (attempt < MAX_FETCH_RETRIES) {
-              await sleepWithSignal(350 * (attempt + 1), cancelCtrl.signal);
+              await sleepWithSignal(450 * (attempt + 1), cancelCtrl.signal);
             }
           }
         }
@@ -1044,7 +1054,11 @@
       this.activeSlice = slice;
       this.activeChunkIndex = slice.chunkId;
       this._setState("loading");
-      this._emitStatus("Synthesizing neural audio...", "loading");
+      const isPiper = Boolean(this.onlineVoice && this.onlineVoice.startsWith("piper:"));
+      this._emitStatus(
+        isPiper ? "Synthesizing on server CPU (slower)..." : "Synthesizing neural audio...",
+        "loading"
+      );
 
       try {
         const entry = await this._fetchOnlineAudio(
@@ -1120,14 +1134,21 @@
             this.cb.onNeedsNativeAudio(true);
           }
           this._emitStatus("Audio ready — tap Play to hear on speaker", "info");
-        } else if (err && err.name === "TimeoutError") {
+        } else if (err && err.status === 429) {
+          this._emitStatus(err.message || "Rate limit reached — please wait a moment", "error");
+        } else if (err && (err.name === "TimeoutError" || err.status === 504)) {
           this._emitStatus(
-            "Online TTS timed out after retries — tap Play or switch to Offline System",
+            "Server busy synthesizing — tap Play to retry (or switch to Andrew for faster speed)",
+            "error"
+          );
+        } else if (err && err.status && err.status >= 500) {
+          this._emitStatus(
+            "Server busy synthesizing — tap Play to retry in a moment",
             "error"
           );
         } else {
           this._emitStatus(
-            "Online TTS unavailable — switch to Offline System mode or check connection",
+            "Connection issue — check Wi-Fi or switch to Offline System",
             "error"
           );
         }

@@ -1,4 +1,4 @@
-# LocalReader Studio — Memory-Hardened Docker Image for Render Free (512 MB) & Cloud
+# LocalReader Studio — Memory-Hardened Docker Image for Render Free (0.1 vCPU / 512 MB)
 FROM python:3.11-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -15,6 +15,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     LOCALREADER_CACHE_MB=40 \
     LOCALREADER_CACHE_MAX_ENTRIES=300 \
     LOCALREADER_PIPER_IDLE_SEC=120 \
+    LOCALREADER_PIPER_TIMEOUT_SEC=40 \
     LOCALREADER_PIPER_DIR=/app/models/piper \
     TMPDIR=/tmp \
     HOME=/home/user
@@ -35,16 +36,12 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/requirements.txt && \
     pip install --no-cache-dir "piper-tts>=1.3.0"
 
-# Pre-download compact self-hosted Piper ONNX neural voices (Male Ryan + Female Lessac)
+# Pre-download ONE lightweight low-footprint Piper voice (en_US-ryan-low, 16kHz) — zero model swapping!
 RUN mkdir -p /app/models/piper && \
-    curl -fsSL -o /app/models/piper/en_US-ryan-medium.onnx \
-      "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx" && \
-    curl -fsSL -o /app/models/piper/en_US-ryan-medium.onnx.json \
-      "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/medium/en_US-ryan-medium.onnx.json" && \
-    curl -fsSL -o /app/models/piper/en_US-lessac-medium.onnx \
-      "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx" && \
-    curl -fsSL -o /app/models/piper/en_US-lessac-medium.onnx.json \
-      "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json"
+    curl -fsSL -o /app/models/piper/en_US-ryan-low.onnx \
+      "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/low/en_US-ryan-low.onnx" && \
+    curl -fsSL -o /app/models/piper/en_US-ryan-low.onnx.json \
+      "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/ryan/low/en_US-ryan-low.onnx.json"
 
 # Copy application backend and frontend
 COPY backend/ /app/backend/

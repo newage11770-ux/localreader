@@ -9,6 +9,11 @@
   const NORMAL_CHUNK_MAX = 720;
   const HARD_CHUNK_MAX = 960;
 
+  // Compact chunks for self-hosted Piper CPU voices (keeps 0.1 vCPU fast and RAM low)
+  const PIPER_FIRST_MAX = 110;
+  const PIPER_NORMAL_MAX = 130;
+  const PIPER_HARD_MAX = 145;
+
   function normalizeWord(str) {
     return (str || "")
       .toLowerCase()
@@ -75,7 +80,12 @@
    * - chunks[] for fast-start instant streaming & prefetching
    * - words[] flat master array with 1-to-1 DOM span indices
    */
-  function buildDocumentModel(rawText, skipMarkdown) {
+  function buildDocumentModel(rawText, skipMarkdown, options) {
+    const compact = Boolean(options && options.compactChunks);
+    const firstMax = compact ? PIPER_FIRST_MAX : FIRST_CHUNK_MAX;
+    const normalMax = compact ? PIPER_NORMAL_MAX : NORMAL_CHUNK_MAX;
+    const hardMax = compact ? PIPER_HARD_MAX : HARD_CHUNK_MAX;
+
     const workingText = skipMarkdown
       ? global.LocalReaderMarkdown.stripMarkdownSymbols(rawText || "")
       : (rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -176,16 +186,16 @@
 
       for (const sent of sentences) {
         const sentLen = sent.reduce((acc, w) => acc + w.text.length + 1, 0);
-        const maxLen = chunks.length === 0 ? FIRST_CHUNK_MAX : NORMAL_CHUNK_MAX;
+        const maxLen = chunks.length === 0 ? firstMax : normalMax;
 
-        // Handle unusually huge single sentence (> HARD_CHUNK_MAX) cleanly at clause/word bounds
+        // Handle unusually huge single sentence (> hardMax) cleanly at clause/word bounds
         if (sentLen > maxLen && currentBuf.length > 0) {
           pushChunk(currentBuf, pIdx);
           currentBuf = [];
           currentLen = 0;
         }
 
-        const effectiveMax = chunks.length === 0 ? FIRST_CHUNK_MAX : HARD_CHUNK_MAX;
+        const effectiveMax = chunks.length === 0 ? firstMax : hardMax;
         if (sentLen > effectiveMax) {
           let subBuf = [];
           let subLen = 0;
@@ -197,7 +207,7 @@
             if (isClauseEnd(w.text)) {
               lastClauseBreak = subBuf.length;
             }
-            const limit = chunks.length === 0 ? FIRST_CHUNK_MAX : NORMAL_CHUNK_MAX;
+            const limit = chunks.length === 0 ? firstMax : normalMax;
             if (subLen >= limit) {
               if (lastClauseBreak > Math.floor(subBuf.length * 0.45)) {
                 const head = subBuf.slice(0, lastClauseBreak);

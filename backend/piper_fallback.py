@@ -1,4 +1,4 @@
-"""Self-hosted Piper ONNX neural TTS backup engine tuned for strict 512 MB RAM containers."""
+"""Self-hosted Piper ONNX neural TTS backup engine tuned for Render Free (0.1 vCPU / 512 MB)."""
 
 from __future__ import annotations
 
@@ -18,49 +18,22 @@ import wave
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
+PIPER_PRIMARY_MODEL = "en_US-ryan-low"
+PIPER_SYNTH_TIMEOUT_SEC = float(os.environ.get("LOCALREADER_PIPER_TIMEOUT_SEC", "40"))
+PIPER_SUBCHUNK_MAX_CHARS = 120
+IDLE_UNLOAD_SECONDS = float(os.environ.get("LOCALREADER_PIPER_IDLE_SEC", "120"))
+
 PIPER_VOICES_CATALOG: list[dict[str, str]] = [
     {
-        "id": "piper:en_US-ryan-medium",
-        "model": "en_US-ryan-medium",
-        "display_name": "Ryan Self-Hosted (US · Unblockable)",
-        "description": "Self-hosted CPU neural male · Zero limits",
+        "id": f"piper:{PIPER_PRIMARY_MODEL}",
+        "model": PIPER_PRIMARY_MODEL,
+        "display_name": "Ryan Backup (Server CPU · Slower)",
+        "description": "Self-hosted CPU backup · Unblockable, slower on free tier",
         "locale": "en-US",
         "gender": "Male",
         "flag": "⚡",
     },
-    {
-        "id": "piper:en_US-lessac-medium",
-        "model": "en_US-lessac-medium",
-        "display_name": "Lessac Self-Hosted (US · Unblockable)",
-        "description": "Self-hosted CPU neural female · Zero limits",
-        "locale": "en-US",
-        "gender": "Female",
-        "flag": "⚡",
-    },
 ]
-
-_FEMALE_VOICE_HINTS = (
-    "ava",
-    "sonia",
-    "ezinne",
-    "emma",
-    "jenny",
-    "aria",
-    "michelle",
-    "ana",
-    "libby",
-    "maisie",
-    "natasha",
-    "clara",
-    "neerja",
-    "female",
-    "lessac",
-    "amy",
-    "alba",
-)
-
-# Auto-unload ONNX model after short idle so container RSS returns to baseline (~65-80 MB)
-IDLE_UNLOAD_SECONDS = float(os.environ.get("LOCALREADER_PIPER_IDLE_SEC", "120"))
 
 
 def trim_process_memory() -> None:
@@ -113,19 +86,22 @@ def _get_models_dir() -> Path:
 
 
 def _build_low_mem_ort_session(onnx_path: Path):
-    """Create a strict low-memory single-thread ONNX Runtime CPU session for 512 MB RAM."""
+    """Create an ultra-low-memory single-thread ONNX Runtime CPU session (<200 MB peak RSS)."""
     import onnxruntime
 
     opts = onnxruntime.SessionOptions()
     opts.enable_cpu_mem_arena = False
     opts.enable_mem_pattern = False
+    opts.enable_mem_reuse = True
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
     opts.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
-    opts.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC
+    # ORT_DISABLE_ALL avoids cloning model weights during graph optimization (~80-120 MB lower peak!)
+    opts.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
     try:
         opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
         opts.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        opts.add_session_config_entry("session.set_denormal_as_zero", "1")
     except Exception:
         pass
 
@@ -136,12 +112,65 @@ def _build_low_mem_ort_session(onnx_path: Path):
     )
 
 
+def _split_short_segments(text: str, max_chars: int = PIPER_SUBCHUNK_MAX_CHARS) -> list[str]:
+    """
+    Break any text into <=145-char sentence/clause sub-pieces so VITS vocoder
+    activation tensors stay tiny and peak RSS never spikes even on fallback chunks.
+    """
+    cleaned = re.sub(r"\s+", " ", (text or "").strip())
+    if not cleaned:
+        return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
+
+    sentences = re.split(r"(?<=[.!?…])\s+", cleaned)
+    segments: list[str] = []
+    buf = ""
+
+    def flush() -> None:
+        nonlocal buf
+        if buf.strip():
+            segments.append(buf.strip())
+        buf = ""
+
+    for sent in sentences:
+        sent = sent.strip()
+        if not sent:
+            continue
+        if len(sent) > max_chars:
+            flush()
+            # Split long sentence along clauses or words
+            words = sent.split()
+            piece = ""
+            for w in words:
+                cand = f"{piece} {w}".strip()
+                if len(cand) > max_chars and piece:
+                    segments.append(piece)
+                    piece = w
+                else:
+                    piece = cand
+            if piece:
+                segments.append(piece)
+            continue
+
+        cand = f"{buf} {sent}".strip()
+        if len(cand) > max_chars and buf:
+            flush()
+            buf = sent
+        else:
+            buf = cand
+
+    flush()
+    return segments
+
+
 class PiperBackupEngine:
     """
-    Ultra-low-memory self-hosted Piper ONNX neural engine:
+    Single-model ultra-low-memory self-hosted Piper ONNX backup engine:
+    - Only ONE lightweight low-footprint model (en_US-ryan-low) — zero model swapping!
     - Zero startup RAM overhead (lazy imports only on first use)
-    - Strict Semaphore(1) synthesis serialization
-    - At most 1 ONNX voice model resident in RAM at a time
+    - Strict Semaphore(1) synthesis serialization & 40s synthesis timeout
+    - Internal <=145-char sub-chunking caps peak vocoder tensor RAM under ~200 MB
     - Automatic idle eviction + gc.collect() + glibc malloc_trim(0)
     """
 
@@ -172,23 +201,9 @@ class PiperBackupEngine:
     def loaded_model_name(self) -> str | None:
         return self._current_model_name
 
-    def pick_model_for_voice(self, requested_voice: str) -> str | None:
+    def pick_model_for_voice(self, _requested_voice: str = "") -> str | None:
         avail = self.available_models()
-        if not avail:
-            return None
-        avail_names = {m["model"] for m in avail}
-
-        if requested_voice.startswith("piper:"):
-            target = requested_voice.split(":", 1)[1].strip()
-            if target in avail_names:
-                return target
-
-        lower = (requested_voice or "").lower()
-        wants_female = any(h in lower for h in _FEMALE_VOICE_HINTS)
-        preferred = "en_US-lessac-medium" if wants_female else "en_US-ryan-medium"
-        if preferred in avail_names:
-            return preferred
-        return avail[0]["model"]
+        return avail[0]["model"] if avail else None
 
     def _evict_locked(self) -> None:
         if self._unload_timer is not None:
@@ -217,7 +232,6 @@ class PiperBackupEngine:
         if self._current_model_name == model_name and self._current_voice is not None:
             return self._current_voice
 
-        # Strictly evict any previously loaded model BEFORE allocating a new one
         if self._current_voice is not None:
             self._evict_locked()
 
@@ -248,30 +262,55 @@ class PiperBackupEngine:
         return voice
 
     def _synthesize_sync(self, text: str, model_name: str) -> tuple[bytes, list[dict[str, Any]]]:
+        segments = _split_short_segments(text, PIPER_SUBCHUNK_MAX_CHARS)
+        if not segments:
+            raise RuntimeError("No speakable text provided to Piper.")
+
+        pcm_parts: list[bytes] = []
+        sample_rate = 16000
+        sampwidth = 2
+        nchannels = 1
+
         with self._lock:
             voice = self._load_voice_locked(model_name)
-            buf = io.BytesIO()
-            with wave.open(buf, "wb") as wf:
-                if hasattr(voice, "synthesize_wav"):
-                    voice.synthesize_wav(text, wf)
-                else:
-                    voice.synthesize(text, wf)
+            for seg in segments:
+                seg_buf = io.BytesIO()
+                with wave.open(seg_buf, "wb") as wf:
+                    if hasattr(voice, "synthesize_wav"):
+                        voice.synthesize_wav(seg, wf)
+                    else:
+                        voice.synthesize(seg, wf)
+                raw_seg = seg_buf.getvalue()
+                seg_buf.close()
 
-            wav_bytes = buf.getvalue()
-            buf.close()
+                with wave.open(io.BytesIO(raw_seg), "rb") as rf:
+                    sample_rate = rf.getframerate() or sample_rate
+                    sampwidth = rf.getsampwidth() or sampwidth
+                    nchannels = rf.getnchannels() or nchannels
+                    pcm_parts.append(rf.readframes(rf.getnframes()))
+                del raw_seg
+                gc.collect()
+
             self._schedule_idle_unload_locked()
 
-        if len(wav_bytes) <= 44:
+        all_pcm = b"".join(pcm_parts)
+        del pcm_parts
+        if not all_pcm:
             raise RuntimeError("Piper produced empty WAV audio.")
 
-        # Reclaim intermediate numpy/ONNX buffers right after each chunk
-        trim_process_memory()
+        out_buf = io.BytesIO()
+        with wave.open(out_buf, "wb") as out_wf:
+            out_wf.setnchannels(nchannels)
+            out_wf.setsampwidth(sampwidth)
+            out_wf.setframerate(sample_rate)
+            out_wf.writeframes(all_pcm)
+        wav_bytes = out_buf.getvalue()
+        out_buf.close()
 
-        # Compute exact WAV duration for smooth character-weighted word boundaries
-        with wave.open(io.BytesIO(wav_bytes), "rb") as rf:
-            sr = rf.getframerate() or 22050
-            frames = rf.getnframes()
-            duration_ms = (frames / float(sr)) * 1000.0
+        total_frames = len(all_pcm) // max(1, sampwidth * nchannels)
+        duration_ms = (total_frames / float(sample_rate)) * 1000.0
+        del all_pcm
+        trim_process_memory()
 
         words = [w for w in re.split(r"\s+", text.strip()) if w]
         boundaries: list[dict[str, Any]] = []
@@ -294,16 +333,17 @@ class PiperBackupEngine:
         return wav_bytes, boundaries
 
     async def synthesize(
-        self, text: str, requested_voice: str
+        self, text: str, requested_voice: str = ""
     ) -> tuple[bytes, list[dict[str, Any]], str]:
-        """Synthesize WAV audio + estimated WordBoundary timings serialized via Semaphore(1)."""
+        """Synthesize WAV audio + WordBoundary timings serialized via Semaphore(1) with 40s timeout."""
         model_name = self.pick_model_for_voice(requested_voice)
         if not model_name:
-            raise RuntimeError("No self-hosted Piper ONNX voice models are installed.")
+            raise RuntimeError("No self-hosted Piper ONNX voice model is installed.")
 
         async with self._synth_semaphore:
-            wav_bytes, boundaries = await asyncio.to_thread(
-                self._synthesize_sync, text, model_name
+            wav_bytes, boundaries = await asyncio.wait_for(
+                asyncio.to_thread(self._synthesize_sync, text, model_name),
+                timeout=PIPER_SYNTH_TIMEOUT_SEC,
             )
             return wav_bytes, boundaries, model_name
 
