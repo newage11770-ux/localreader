@@ -19,13 +19,25 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.background import BackgroundTask
 
+from .disk_cache import shared_disk_cache
+from .guardrails import (
+    EXPORT_MAX_WORDS,
+    MAX_UPLOAD_MB,
+    chunk_rate_limiter,
+    enforce_export_word_limit,
+    enforce_upload_size,
+    export_rate_limiter,
+    get_client_ip,
+    upload_rate_limiter,
+)
 from .network_utils import generate_qr_png_bytes, get_network_info
 from .pdf_extractor import extract_document
+from .piper_fallback import piper_backup
 from .tts_engine import (
     DEFAULT_VOICE,
     export_full_mp3,
     get_available_voices,
-    get_cached_audio_bytes,
+    get_cached_audio_entry,
     synthesize_chunk,
 )
 
@@ -142,8 +154,19 @@ app.add_middleware(
 
 
 @app.get("/api/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok", "app": "LocalReader", "version": "1.0.0"}
+async def health() -> dict[str, Any]:
+    return {
+        "status": "ok",
+        "app": "LocalReader",
+        "version": "1.2.0",
+        "piper_backup_available": piper_backup.is_available(),
+        "piper_models": [m["model"] for m in piper_backup.available_models()],
+        "cache": shared_disk_cache.stats(),
+        "limits": {
+            "max_upload_mb": MAX_UPLOAD_MB,
+            "export_max_words": EXPORT_MAX_WORDS,
+        },
+    }
 
 
 @app.get("/api/voices")
@@ -152,7 +175,8 @@ async def list_voices(refresh: bool = Query(default=False)) -> dict[str, Any]:
 
 
 @app.post("/api/tts/chunk")
-async def tts_chunk(req: TTSChunkRequest) -> dict[str, Any]:
+async def tts_chunk(req: TTSChunkRequest, request: Request) -> dict[str, Any]:
+    chunk_rate_limiter.check(get_client_ip(request))
     try:
         result = await synthesize_chunk(
             text=req.text,
@@ -171,16 +195,17 @@ async def tts_chunk(req: TTSChunkRequest) -> dict[str, Any]:
 @app.get("/api/tts/audio/{audio_id}")
 async def tts_audio_stream(audio_id: str, request: Request) -> Response:
     """
-    Serve synthesized MP3 bytes over HTTP with full RFC 7233 Range / 206 Partial Content
+    Serve synthesized MP3/WAV bytes over HTTP with full RFC 7233 Range / 206 Partial Content
     support for rock-solid iOS Safari AVPlayer & Android MediaPlayer playback.
     """
     if not re.fullmatch(r"[a-f0-9]{16,64}", audio_id):
         raise HTTPException(status_code=400, detail="Invalid audio ID.")
 
-    data = get_cached_audio_bytes(audio_id)
-    if data is None:
+    entry = get_cached_audio_entry(audio_id)
+    if entry is None:
         raise HTTPException(status_code=404, detail="Audio chunk expired or not found.")
 
+    data, media_type = entry
     total = len(data)
     range_header = request.headers.get("range")
     base_headers = {
@@ -211,7 +236,7 @@ async def tts_audio_stream(audio_id: str, request: Request) -> Response:
             return Response(
                 content=chunk,
                 status_code=206,
-                media_type="audio/mpeg",
+                media_type=media_type,
                 headers={
                     **base_headers,
                     "Content-Range": f"bytes {start}-{end}/{total}",
@@ -222,7 +247,7 @@ async def tts_audio_stream(audio_id: str, request: Request) -> Response:
     return Response(
         content=data,
         status_code=200,
-        media_type="audio/mpeg",
+        media_type=media_type,
         headers={
             **base_headers,
             "Content-Length": str(total),
@@ -238,7 +263,10 @@ def _safe_unlink(path: Path) -> None:
 
 
 @app.post("/api/tts/export")
-async def tts_export(req: TTSExportRequest) -> FileResponse:
+async def tts_export(req: TTSExportRequest, request: Request) -> FileResponse:
+    export_rate_limiter.check(get_client_ip(request))
+    word_count = len([w for w in re.split(r"\s+", req.text.strip()) if w])
+    enforce_export_word_limit(word_count)
     try:
         mp3_bytes = await export_full_mp3(
             text=req.text,
@@ -272,10 +300,12 @@ async def tts_export(req: TTSExportRequest) -> FileResponse:
 
 
 @app.post("/api/extract")
-async def extract_file(file: UploadFile = File(...)) -> dict[str, Any]:
+async def extract_file(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    upload_rate_limiter.check(get_client_ip(request))
     content = await file.read()
     if not content:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    enforce_upload_size(len(content))
     try:
         return extract_document(file.filename or "document.txt", content)
     except ValueError as exc:

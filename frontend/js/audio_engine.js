@@ -879,6 +879,7 @@
           audioUrl: data.audio_url || "",
           dataUrl,
           blobUrl,
+          provider: data.provider || "edge-tts",
           boundaries: Array.isArray(data.boundaries) ? data.boundaries : [],
           boundaryType: data.boundary_type || "WordBoundary",
           envelope: null,
@@ -1022,7 +1023,14 @@
       this.audioUnlocked = true;
       this.audio.playbackRate = this.speed;
       this._setState("playing");
-      this._emitStatus("Playing · Neural AI", "playing");
+      const prov = this.activeEntry && this.activeEntry.provider;
+      const playLabel =
+        prov === "piper"
+          ? "Playing · Self-Hosted Neural"
+          : prov === "piper-backup"
+          ? "Playing · Backup Neural Voice"
+          : "Playing · Neural AI";
+      this._emitStatus(playLabel, "playing");
       this._startRafLoop();
       this._armStallWatchdog(mySession);
     }

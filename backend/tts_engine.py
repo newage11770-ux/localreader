@@ -6,6 +6,7 @@ import asyncio
 import base64
 from collections import OrderedDict
 import hashlib
+import os
 import socket
 import time
 from typing import Any
@@ -13,6 +14,8 @@ from typing import Any
 import aiohttp
 import edge_tts
 
+from .disk_cache import shared_disk_cache
+from .piper_fallback import piper_backup
 from .text_processor import (
     has_speakable_content,
     split_text_for_export,
@@ -105,35 +108,49 @@ class ChunkLRUCache:
 
 
 class AudioBytesLRUCache:
-    """Bounded in-memory LRU cache of raw MP3 bytes keyed by audio_id for HTTP Range streaming."""
+    """Bounded in-memory LRU cache of raw audio bytes + mime_type keyed by audio_id."""
 
     def __init__(self, max_items: int = 96) -> None:
         self._max_items = max_items
-        self._store: OrderedDict[str, bytes] = OrderedDict()
+        self._store: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
 
-    def get(self, audio_id: str) -> bytes | None:
+    def get(self, audio_id: str) -> tuple[bytes, str] | None:
         item = self._store.get(audio_id)
         if item is not None:
             self._store.move_to_end(audio_id)
         return item
 
-    def set(self, audio_id: str, data: bytes) -> None:
-        self._store[audio_id] = data
+    def set(self, audio_id: str, data: bytes, mime_type: str = "audio/mpeg") -> None:
+        self._store[audio_id] = (data, mime_type)
         self._store.move_to_end(audio_id)
         while len(self._store) > self._max_items:
             self._store.popitem(last=False)
 
 
+_CONCURRENCY = max(1, min(16, int(os.environ.get("LOCALREADER_CONCURRENCY", "4"))))
 _chunk_cache = ChunkLRUCache(max_items=64)
 _audio_bytes_cache = AudioBytesLRUCache(max_items=96)
-_chunk_synth_semaphore = asyncio.Semaphore(2)
+_chunk_synth_semaphore = asyncio.Semaphore(_CONCURRENCY)
 _voices_cache: dict[str, Any] = {"ts": 0.0, "data": None}
 _VOICES_TTL_SECONDS = 1800.0
 
 
+def get_cached_audio_entry(audio_id: str) -> tuple[bytes, str] | None:
+    """Retrieve (audio_bytes, mime_type) from RAM or shared disk cache for HTTP 206 streaming."""
+    hit = _audio_bytes_cache.get(audio_id)
+    if hit is not None:
+        return hit
+    disk_hit = shared_disk_cache.get_audio_bytes_and_mime(audio_id)
+    if disk_hit is not None:
+        _audio_bytes_cache.set(audio_id, disk_hit[0], disk_hit[1])
+        return disk_hit
+    return None
+
+
 def get_cached_audio_bytes(audio_id: str) -> bytes | None:
-    """Retrieve synthesized MP3 bytes for HTTP 206 byte-range streaming on mobile."""
-    return _audio_bytes_cache.get(audio_id)
+    """Backward-compatible helper returning raw cached audio bytes."""
+    hit = get_cached_audio_entry(audio_id)
+    return hit[0] if hit is not None else None
 
 
 def speed_to_rate_str(speed: float) -> str:
@@ -179,8 +196,28 @@ def _format_voice_entry(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _self_hosted_voice_entries() -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for idx, meta in enumerate(piper_backup.available_models()):
+        entries.append(
+            {
+                "short_name": meta["id"],
+                "display_name": meta["display_name"],
+                "description": meta["description"],
+                "friendly_name": meta["display_name"],
+                "locale": meta["locale"],
+                "gender": meta["gender"],
+                "flag": meta["flag"],
+                "pinned": True,
+                "pin_order": len(PINNED_VOICES) + idx,
+                "provider": "piper",
+            }
+        )
+    return entries
+
+
 async def get_available_voices(force_refresh: bool = False) -> dict[str, Any]:
-    """Return pinned top voices plus all searchable edge-tts neural voices."""
+    """Return pinned top voices (+ self-hosted Piper neural voices when available) and edge-tts catalog."""
     now = time.monotonic()
     if (
         not force_refresh
@@ -188,6 +225,8 @@ async def get_available_voices(force_refresh: bool = False) -> dict[str, Any]:
         and (now - _voices_cache["ts"]) < _VOICES_TTL_SECONDS
     ):
         return _voices_cache["data"]
+
+    self_hosted = _self_hosted_voice_entries()
 
     try:
         try:
@@ -216,7 +255,7 @@ async def get_available_voices(force_refresh: bool = False) -> dict[str, Any]:
                 )
 
         pinned = sorted(
-            [v for v in formatted if v["pinned"]],
+            [v for v in formatted if v["pinned"]] + self_hosted,
             key=lambda v: v["pin_order"],
         )
         others = sorted(
@@ -233,12 +272,13 @@ async def get_available_voices(force_refresh: bool = False) -> dict[str, Any]:
             "others": others,
             "total": len(pinned) + len(others),
             "online": True,
+            "piper_backup_available": len(self_hosted) > 0,
         }
         _voices_cache["ts"] = now
         _voices_cache["data"] = result
         return result
     except Exception:
-        # Offline fallback: still return pinned voice metadata so UI remains intact
+        # Offline fallback: still return pinned + self-hosted Piper voices so UI remains intact
         fallback_pinned = [
             {
                 "short_name": meta["short_name"],
@@ -252,13 +292,14 @@ async def get_available_voices(force_refresh: bool = False) -> dict[str, Any]:
                 "pin_order": idx,
             }
             for idx, meta in enumerate(PINNED_VOICES)
-        ]
+        ] + self_hosted
         return {
             "default_voice": DEFAULT_VOICE,
             "pinned": fallback_pinned,
             "others": [],
             "total": len(fallback_pinned),
             "online": False,
+            "piper_backup_available": len(self_hosted) > 0,
         }
 
 
@@ -360,7 +401,15 @@ async def synthesize_chunk(
     voice: str = DEFAULT_VOICE,
     rate: str = "+0%",
 ) -> dict[str, Any]:
-    """Synthesize a single chunk into MP3 bytes (base64) + exact WordBoundary timestamps."""
+    """
+    Synthesize a single chunk into audio + WordBoundary timestamps.
+    Lookup order:
+      1. RAM LRU cache (0ms)
+      2. Shared lecture disk cache (1ms, shared across all students)
+      3. Direct self-hosted Piper ONNX voice (if voice starts with 'piper:')
+      4. Microsoft edge-tts (primary), with automatic seamless Piper ONNX backup
+         if Microsoft ever throttles or times out.
+    """
     cleaned = text.strip()
     if not cleaned or not has_speakable_content(cleaned):
         return {
@@ -370,46 +419,129 @@ async def synthesize_chunk(
             "mime_type": "audio/mpeg",
             "boundaries": [],
             "boundary_type": "WordBoundary",
+            "provider": "none",
+            "cached": False,
             "empty": True,
             "byte_length": 0,
         }
 
     audio_id = hashlib.sha256(f"{voice}|{rate}|{cleaned}".encode("utf-8")).hexdigest()[:24]
     cache_key = (cleaned, voice, rate)
+
+    # 1. RAM LRU hit
     cached = _chunk_cache.get(cache_key)
     if cached is not None:
         if _audio_bytes_cache.get(audio_id) is None and cached.get("audio_base64"):
-            _audio_bytes_cache.set(audio_id, base64.b64decode(cached["audio_base64"]))
-        return cached
+            _audio_bytes_cache.set(
+                audio_id,
+                base64.b64decode(cached["audio_base64"]),
+                cached.get("mime_type", "audio/mpeg"),
+            )
+        return {**cached, "cached": True}
 
+    # 2. Shared lecture disk cache hit (zero upstream TTS call across all students!)
+    disk_hit = shared_disk_cache.get_chunk(audio_id)
+    if disk_hit is not None:
+        audio_bytes, meta = disk_hit
+        mime_type = meta.get("mime_type", "audio/mpeg")
+        _audio_bytes_cache.set(audio_id, audio_bytes, mime_type)
+        payload = {
+            "audio_id": audio_id,
+            "audio_url": f"/api/tts/audio/{audio_id}",
+            "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+            "mime_type": mime_type,
+            "boundaries": meta.get("boundaries", []),
+            "boundary_type": meta.get("boundary_type", "WordBoundary"),
+            "provider": meta.get("provider", "edge-tts"),
+            "cached": True,
+            "empty": False,
+            "byte_length": len(audio_bytes),
+        }
+        _chunk_cache.set(cache_key, payload)
+        return payload
+
+    # 3/4. Synthesize under bounded concurrency semaphore
+    used_fallback = False
     async with _chunk_synth_semaphore:
-        cached_again = _chunk_cache.get(cache_key)
-        if cached_again is not None:
-            if _audio_bytes_cache.get(audio_id) is None and cached_again.get("audio_base64"):
-                _audio_bytes_cache.set(audio_id, base64.b64decode(cached_again["audio_base64"]))
-            return cached_again
+        # Re-check shared cache in case another student just synthesized the exact same lecture line
+        disk_again = shared_disk_cache.get_chunk(audio_id)
+        if disk_again is not None:
+            audio_bytes, meta = disk_again
+            mime_type = meta.get("mime_type", "audio/mpeg")
+            _audio_bytes_cache.set(audio_id, audio_bytes, mime_type)
+            payload = {
+                "audio_id": audio_id,
+                "audio_url": f"/api/tts/audio/{audio_id}",
+                "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
+                "mime_type": mime_type,
+                "boundaries": meta.get("boundaries", []),
+                "boundary_type": meta.get("boundary_type", "WordBoundary"),
+                "provider": meta.get("provider", "edge-tts"),
+                "cached": True,
+                "empty": False,
+                "byte_length": len(audio_bytes),
+            }
+            _chunk_cache.set(cache_key, payload)
+            return payload
 
-        audio_bytes, boundaries, boundary_type = await _stream_edge_tts(
-            text=cleaned,
-            voice=voice,
-            rate=rate,
-            with_boundaries=True,
-            retries=2,
-            timeout_sec=15.0,
-        )
+        if voice.startswith("piper:"):
+            audio_bytes, boundaries, _model = await piper_backup.synthesize(cleaned, voice)
+            mime_type = "audio/wav"
+            boundary_type = "WordBoundary"
+            provider = "piper"
+        else:
+            try:
+                audio_bytes, boundaries, boundary_type = await _stream_edge_tts(
+                    text=cleaned,
+                    voice=voice,
+                    rate=rate,
+                    with_boundaries=True,
+                    retries=2,
+                    timeout_sec=15.0,
+                )
+                mime_type = "audio/mpeg"
+                provider = "edge-tts"
+            except Exception as edge_err:
+                # Seamless automatic self-hosted Piper neural backup if Microsoft throttles/blocks
+                if piper_backup.is_available():
+                    audio_bytes, boundaries, _model = await piper_backup.synthesize(cleaned, voice)
+                    mime_type = "audio/wav"
+                    boundary_type = "WordBoundary"
+                    provider = "piper-backup"
+                    used_fallback = True
+                else:
+                    raise edge_err
 
-    _audio_bytes_cache.set(audio_id, audio_bytes)
+    effective_id = f"{audio_id[:18]}fb0001" if used_fallback else audio_id
+    _audio_bytes_cache.set(effective_id, audio_bytes, mime_type)
+
     payload = {
-        "audio_id": audio_id,
-        "audio_url": f"/api/tts/audio/{audio_id}",
+        "audio_id": effective_id,
+        "audio_url": f"/api/tts/audio/{effective_id}",
         "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
-        "mime_type": "audio/mpeg",
+        "mime_type": mime_type,
         "boundaries": boundaries,
         "boundary_type": boundary_type,
+        "provider": provider,
+        "cached": False,
         "empty": False,
         "byte_length": len(audio_bytes),
     }
-    _chunk_cache.set(cache_key, payload)
+
+    # Persist primary results (edge-tts & explicit piper) in shared lecture disk cache
+    if not used_fallback:
+        _chunk_cache.set(cache_key, payload)
+        shared_disk_cache.put_chunk(
+            audio_id,
+            audio_bytes,
+            {
+                "mime_type": mime_type,
+                "boundaries": boundaries,
+                "boundary_type": boundary_type,
+                "provider": provider,
+                "byte_length": len(audio_bytes),
+            },
+        )
     return payload
 
 
@@ -428,15 +560,16 @@ async def export_full_mp3(
     if not chunks:
         raise ValueError("No speakable text provided to export.")
 
+    export_voice = DEFAULT_VOICE if (voice or "").startswith("piper:") else voice
     rate_str = speed_to_rate_str(speed)
-    semaphore = asyncio.Semaphore(4)
+    semaphore = asyncio.Semaphore(3)
     results: list[bytes] = [b""] * len(chunks)
 
     async def worker(idx: int, chunk_text: str) -> None:
         async with semaphore:
             audio_bytes, _bnds, _btype = await _stream_edge_tts(
                 text=chunk_text,
-                voice=voice,
+                voice=export_voice,
                 rate=rate_str,
                 with_boundaries=False,
                 retries=3,
