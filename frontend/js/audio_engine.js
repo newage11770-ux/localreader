@@ -16,7 +16,7 @@
 
   const PREFETCH_AHEAD = 2;
   const MAX_CACHE_ENTRIES = 60;
-  const CHUNK_FETCH_TIMEOUT_MS = 10000;
+  const CHUNK_FETCH_TIMEOUT_MS = 15000;
   const MAX_FETCH_RETRIES = 2;
 
   const UA = (typeof navigator !== "undefined" && navigator.userAgent) || "";
