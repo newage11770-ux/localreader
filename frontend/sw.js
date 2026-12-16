@@ -1,12 +1,12 @@
-const CACHE_NAME = "localreader-shell-v4";
+const CACHE_NAME = "localreader-shell-v5";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
-  "/css/styles.css?v=3",
-  "/js/markdown_cleaner.js?v=3",
-  "/js/chunker.js?v=3",
-  "/js/audio_engine.js?v=3",
-  "/js/app.js?v=3",
+  "/css/styles.css?v=4",
+  "/js/markdown_cleaner.js?v=4",
+  "/js/chunker.js?v=4",
+  "/js/audio_engine.js?v=4",
+  "/js/app.js?v=4",
   "/icons/apple-touch-icon.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",

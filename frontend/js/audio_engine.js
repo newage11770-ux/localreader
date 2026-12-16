@@ -14,10 +14,44 @@
   const SILENT_WAV_URI =
     "data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA";
 
-  const PREFETCH_AHEAD = 2;
+  const PREFETCH_AHEAD = 1;
   const MAX_CACHE_ENTRIES = 60;
-  const CHUNK_FETCH_TIMEOUT_MS = 15000;
+  const CHUNK_FETCH_TIMEOUT_MS = 22000;
   const MAX_FETCH_RETRIES = 2;
+
+  function buildChimeWavDataUri() {
+    const sr = 8000;
+    const dur = 0.28;
+    const count = Math.floor(sr * dur);
+    const buf = new ArrayBuffer(44 + count);
+    const view = new DataView(buf);
+    const writeStr = (off, s) => {
+      for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+    };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + count, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, sr, true);
+    view.setUint32(28, sr, true);
+    view.setUint16(32, 1, true);
+    view.setUint16(34, 8, true);
+    writeStr(36, "data");
+    view.setUint32(40, count, true);
+    for (let i = 0; i < count; i++) {
+      const t = i / sr;
+      const freq = t < 0.13 ? 523.25 : 659.25;
+      const env = Math.pow(Math.sin(Math.PI * (t / dur)), 0.7);
+      view.setUint8(44 + i, Math.max(0, Math.min(255, Math.round(128 + 48 * env * Math.sin(2 * Math.PI * freq * t)))));
+    }
+    const bytes = new Uint8Array(buf);
+    let bin = "";
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return "data:audio/wav;base64," + btoa(bin);
+  }
 
   const UA = (typeof navigator !== "undefined" && navigator.userAgent) || "";
   const IS_ANDROID = /Android/i.test(UA);
@@ -482,6 +516,45 @@
       }
     }
 
+    testSpeakerSound() {
+      // Plays a crisp 0.28s chime directly on the persistent <audio> element inside user tap
+      // to verify phone speaker output AND unlock iOS/Android audio simultaneously.
+      const chimeUri = buildChimeWavDataUri();
+      const wasPlaying = this.state === "playing" || this.state === "loading";
+      if (wasPlaying) {
+        this.pause();
+      }
+      const myPrime = ++this.primeToken;
+      this.isPriming = true;
+      this.hasLoadedRealSrc = false;
+      this.audio.muted = false;
+      this.audio.volume = Math.max(0.5, this.volume);
+      this.audio.src = chimeUri;
+      const p = this.audio.play();
+      if (p && typeof p.then === "function") {
+        return p
+          .then(() => {
+            this.audioUnlocked = true;
+            setTimeout(() => {
+              if (myPrime === this.primeToken) {
+                this.isPriming = false;
+              }
+            }, 350);
+            return true;
+          })
+          .catch((err) => {
+            if (myPrime === this.primeToken) {
+              this.isPriming = false;
+            }
+            if (this.cb.onNeedsNativeAudio) this.cb.onNeedsNativeAudio(true);
+            throw err;
+          });
+      }
+      this.isPriming = false;
+      this.audioUnlocked = true;
+      return Promise.resolve(true);
+    }
+
     stop(silent = false) {
       this.sessionId++;
       this._clearStallWatchdog();
@@ -489,14 +562,17 @@
       this._cancelOfflineSpeech();
       this._stopRafLoop();
 
-      try {
-        this.primeToken++;
-        this.isPriming = false;
-        this.audio.pause();
-        if (this.hasLoadedRealSrc) {
-          this.audio.currentTime = 0;
-        }
-      } catch (_err) {}
+      // Do not cancel an in-flight user-gesture unlockAudio() primer during silent document reload
+      if (!(silent && this.isPriming)) {
+        try {
+          this.primeToken++;
+          this.isPriming = false;
+          this.audio.pause();
+          if (this.hasLoadedRealSrc) {
+            this.audio.currentTime = 0;
+          }
+        } catch (_err) {}
+      }
 
       this.hasLoadedRealSrc = false;
       this.activeChunkIndex = 0;
@@ -689,7 +765,8 @@
         return await res.json();
       } catch (err) {
         if (timedOut) {
-          const tErr = new Error("Chunk synthesis timed out (10s)");
+          const secs = Math.round(CHUNK_FETCH_TIMEOUT_MS / 1000);
+          const tErr = new Error(`Chunk synthesis timed out (${secs}s)`);
           tErr.name = "TimeoutError";
           throw tErr;
         }
@@ -901,12 +978,17 @@
           return;
         }
         // If playback claims to be playing yet currentTime did not advance at all,
-        // automatically switch to the next fallback source (data URI / blob URL).
+        // automatically switch to the next fallback source (blob / data URI), or reveal native controls.
         const progressed = (this.audio.currentTime || 0) > startTime + 0.02 || this.audio.ended;
-        if (!progressed && this.activeSourceIdx + 1 < this.activeSourceCandidates.length) {
-          console.warn("[LocalReader] Audio source stalled at 0s — switching to fallback source");
-          this.activeSourceIdx++;
-          this._attemptPlayCurrentCandidate(mySession).catch(() => {});
+        if (!progressed) {
+          if (this.activeSourceIdx + 1 < this.activeSourceCandidates.length) {
+            console.warn("[LocalReader] Audio source stalled at 0s — switching to fallback source");
+            this.activeSourceIdx++;
+            this._attemptPlayCurrentCandidate(mySession).catch(() => {});
+          } else if (IS_MOBILE && this.cb.onNeedsNativeAudio) {
+            this.cb.onNeedsNativeAudio(true);
+            this._emitStatus("Tap Play on the audio bar below if muted", "info");
+          }
         }
       }, 2200);
     }
@@ -927,11 +1009,8 @@
       this.audio.muted = this.volume <= 0.001;
       this.audio.volume = this.volume;
       this.audio.defaultPlaybackRate = this.speed;
+      // Assign src directly WITHOUT calling audio.load(), which resets mobile user-gesture unlock
       this.audio.src = src;
-      this.audio.load();
-      try {
-        this.audio.currentTime = 0;
-      } catch (_e) {}
       this.audio.playbackRate = this.speed;
 
       const playPromise = this.audio.play();
@@ -1029,6 +1108,9 @@
         console.error("[LocalReader] Online TTS error:", err);
         this._setState("paused");
         if (err && err.name === "NotAllowedError") {
+          if (IS_MOBILE && this.cb.onNeedsNativeAudio) {
+            this.cb.onNeedsNativeAudio(true);
+          }
           this._emitStatus("Audio ready — tap Play to hear on speaker", "info");
         } else if (err && err.name === "TimeoutError") {
           this._emitStatus(
@@ -1048,33 +1130,45 @@
       if (!this.doc || this.mode !== "online") return;
       const targetVoice = this.onlineVoice;
 
-      for (let offset = 1; offset <= PREFETCH_AHEAD; offset++) {
+      // Strictly sequential prefetching (1 chunk at a time) so free cloud CPUs like Render
+      // never stall from concurrent Microsoft TTS WebSockets.
+      const fetchNextSequential = (offset) => {
+        if (
+          offset > PREFETCH_AHEAD ||
+          mySession !== this.sessionId ||
+          this.mode !== "online" ||
+          this.onlineVoice !== targetVoice
+        ) {
+          return;
+        }
         const nextId = currentChunkId + offset;
-        if (nextId >= this.doc.chunks.length) break;
+        if (nextId >= this.doc.chunks.length) return;
         const nextChunk = this.doc.chunks[nextId];
-        if (!nextChunk.speakable) continue;
+        if (!nextChunk.speakable) {
+          fetchNextSequential(offset + 1);
+          return;
+        }
         const key = this._makeCacheKey(nextChunk.text, targetVoice);
-        if (this.chunkCache.has(key) || this.inFlight.has(key)) continue;
+        if (this.chunkCache.has(key) || this.inFlight.has(key)) {
+          fetchNextSequential(offset + 1);
+          return;
+        }
+        this._fetchOnlineAudio(
+          nextChunk.text,
+          targetVoice,
+          nextChunk.id,
+          true,
+          mySession
+        )
+          .then(() => fetchNextSequential(offset + 1))
+          .catch(() => {});
+      };
 
-        const timerId = setTimeout(() => {
-          this.prefetchTimers.delete(timerId);
-          if (
-            mySession !== this.sessionId ||
-            this.mode !== "online" ||
-            this.onlineVoice !== targetVoice
-          ) {
-            return;
-          }
-          this._fetchOnlineAudio(
-            nextChunk.text,
-            targetVoice,
-            nextChunk.id,
-            true,
-            mySession
-          ).catch(() => {});
-        }, (offset - 1) * 180);
-        this.prefetchTimers.add(timerId);
-      }
+      const timerId = setTimeout(() => {
+        this.prefetchTimers.delete(timerId);
+        fetchNextSequential(1);
+      }, 450);
+      this.prefetchTimers.add(timerId);
     }
 
     _handleChunkEnded(mySession) {
@@ -1206,6 +1300,7 @@
         }
 
         let started = false;
+        let startedAt = 0;
         let gotNativeBoundary = false;
 
         if (this.offlineStartWatchdog) clearTimeout(this.offlineStartWatchdog);
@@ -1223,6 +1318,7 @@
         utter.onstart = () => {
           if (mySession !== this.sessionId) return;
           started = true;
+          startedAt = performance.now();
           if (this.offlineStartWatchdog) {
             clearTimeout(this.offlineStartWatchdog);
             this.offlineStartWatchdog = null;
@@ -1297,6 +1393,17 @@
           if (this.offlineFallbackTimer) {
             clearInterval(this.offlineFallbackTimer);
             this.offlineFallbackTimer = null;
+          }
+          const elapsed = startedAt ? performance.now() - startedAt : 0;
+          // Detect silent instant-end bug where browser TTS drops a multi-word segment in <120ms
+          if (seg.words.length >= 3 && (!started || elapsed < 120)) {
+            this._stopRafLoop();
+            this._setState("paused");
+            this._emitStatus(
+              "Offline voice produced no speech on this device — switch to Online AI",
+              "error"
+            );
+            return;
           }
           speakSegment(segIdx + 1);
         };

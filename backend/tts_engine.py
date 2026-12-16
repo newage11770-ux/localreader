@@ -126,6 +126,7 @@ class AudioBytesLRUCache:
 
 _chunk_cache = ChunkLRUCache(max_items=64)
 _audio_bytes_cache = AudioBytesLRUCache(max_items=96)
+_chunk_synth_semaphore = asyncio.Semaphore(2)
 _voices_cache: dict[str, Any] = {"ts": 0.0, "data": None}
 _VOICES_TTL_SECONDS = 1800.0
 
@@ -381,14 +382,21 @@ async def synthesize_chunk(
             _audio_bytes_cache.set(audio_id, base64.b64decode(cached["audio_base64"]))
         return cached
 
-    audio_bytes, boundaries, boundary_type = await _stream_edge_tts(
-        text=cleaned,
-        voice=voice,
-        rate=rate,
-        with_boundaries=True,
-        retries=2,
-        timeout_sec=10.0,
-    )
+    async with _chunk_synth_semaphore:
+        cached_again = _chunk_cache.get(cache_key)
+        if cached_again is not None:
+            if _audio_bytes_cache.get(audio_id) is None and cached_again.get("audio_base64"):
+                _audio_bytes_cache.set(audio_id, base64.b64decode(cached_again["audio_base64"]))
+            return cached_again
+
+        audio_bytes, boundaries, boundary_type = await _stream_edge_tts(
+            text=cleaned,
+            voice=voice,
+            rate=rate,
+            with_boundaries=True,
+            retries=2,
+            timeout_sec=15.0,
+        )
 
     _audio_bytes_cache.set(audio_id, audio_bytes)
     payload = {

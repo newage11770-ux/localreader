@@ -84,6 +84,7 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
     fontDecreaseBtn: $("btn-font-dec"),
     fontIncreaseBtn: $("btn-font-inc"),
     fontSizeLabel: $("font-size-label"),
+    testSoundBtn: $("btn-test-sound"),
     clearTextBtn: $("btn-clear-text"),
     // Paste fallback banner
     pasteBanner: $("paste-fallback-banner"),
@@ -188,6 +189,11 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
     onProgress: handleProgressUpdate,
     onStatus: handleStatusUpdate,
     onVisualizerFrame: renderWaveformFrame,
+    onNeedsNativeAudio: (show) => {
+      if (els.audio) {
+        els.audio.classList.toggle("hidden", !show);
+      }
+    },
     onFinish: () => {
       showToast("Finished reading document verbatim", "success");
     },
@@ -1153,12 +1159,12 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
       const y = (h - bh) / 2;
       const r = barW / 2;
 
-      if (playing || loading) {
+      if (playing) {
         ctx.fillStyle = Math.abs(i - center) < BAR_COUNT * 0.24 ? amber : indigo;
         ctx.globalAlpha = 0.55 + barHeights[i] * 0.45;
       } else {
         ctx.fillStyle = muted;
-        ctx.globalAlpha = 0.7;
+        ctx.globalAlpha = loading ? 0.55 : 0.7;
       }
 
       ctx.beginPath();
@@ -1396,6 +1402,25 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
       applyFontSize(state.fontSize + 2);
       saveState();
     });
+    if (els.testSoundBtn) {
+      els.testSoundBtn.addEventListener("click", () => {
+        if (els.audio) els.audio.classList.remove("hidden");
+        engine
+          .testSpeakerSound()
+          .then(() => {
+            showToast(
+              "Chime played! If you didn't hear it, check phone Silent switch & media volume.",
+              "success"
+            );
+          })
+          .catch(() => {
+            showToast(
+              "Browser blocked audio — tap Play on the native audio bar below.",
+              "error"
+            );
+          });
+      });
+    }
     els.clearTextBtn.addEventListener("click", () => {
       if (!state.text) return;
       state.docName = "";

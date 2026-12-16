@@ -1487,6 +1487,21 @@ button {
   }
 }
 
+.btn-compact {
+  height: 36px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.native-audio-bar {
+  width: 100%;
+  height: 36px;
+  margin-top: 4px;
+  border-radius: 10px;
+  outline: none;
+  opacity: 0.92;
+}
+
 /* ==================== MOBILE / IPHONE 14 PRO MAX RESPONSIVE ==================== */
 
 @media (max-width: 860px) {
@@ -1590,12 +1605,14 @@ button {
   }
 
   .waveform-canvas {
-    width: 78px;
-    height: 22px;
+    width: 54px;
+    height: 20px;
   }
 
   .status-pill {
-    display: none;
+    display: inline-flex;
+    font-size: 11px;
+    max-width: 175px;
   }
 
   .dock-controls-row {
