@@ -14,11 +14,11 @@
   const SILENT_WAV_URI =
     "data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA";
 
-  const PREFETCH_AHEAD = 1;
+  const PREFETCH_AHEAD = 2;
   const MAX_CACHE_ENTRIES = 60;
-  const CHUNK_FETCH_TIMEOUT_MS = 22000;
+  const CHUNK_FETCH_TIMEOUT_MS = 26000;
   const PIPER_FETCH_TIMEOUT_MS = 45000;
-  const MAX_FETCH_RETRIES = 2;
+  const MAX_FETCH_RETRIES = 1;
 
   function buildChimeWavDataUri() {
     const sr = 8000;
@@ -798,7 +798,12 @@
           throw httpErr;
         }
 
-        return await res.json();
+        const payload = await res.json();
+        const hdrEngine = res.headers.get("x-tts-engine");
+        const hdrMs = res.headers.get("x-tts-ms");
+        if (hdrEngine) payload._ttsEngine = hdrEngine;
+        if (hdrMs) payload._ttsMs = Number(hdrMs);
+        return payload;
       } catch (err) {
         if (timedOut) {
           const secs = Math.round(timeoutMs / 1000);
@@ -1196,8 +1201,8 @@
       if (!this.doc || this.mode !== "online") return;
       const targetVoice = this.onlineVoice;
 
-      // Strictly sequential prefetching (1 chunk at a time) so free cloud CPUs like Render
-      // never stall from concurrent Microsoft TTS WebSockets.
+      // Start lookahead prefetching immediately (0ms delay) for chunk i+1 and i+2
+      // sequentially so 2 upcoming chunks stay warm in RAM without saturating 0.1 vCPU.
       const fetchNextSequential = (offset) => {
         if (
           offset > PREFETCH_AHEAD ||
@@ -1215,8 +1220,15 @@
           return;
         }
         const key = this._makeCacheKey(nextChunk.text, targetVoice);
-        if (this.chunkCache.has(key) || this.inFlight.has(key)) {
+        if (this.chunkCache.has(key)) {
           fetchNextSequential(offset + 1);
+          return;
+        }
+        if (this.inFlight.has(key)) {
+          this.inFlight
+            .get(key)
+            .then(() => fetchNextSequential(offset + 1))
+            .catch(() => {});
           return;
         }
         this._fetchOnlineAudio(
@@ -1230,11 +1242,7 @@
           .catch(() => {});
       };
 
-      const timerId = setTimeout(() => {
-        this.prefetchTimers.delete(timerId);
-        fetchNextSequential(1);
-      }, 450);
-      this.prefetchTimers.add(timerId);
+      fetchNextSequential(1);
     }
 
     _handleChunkEnded(mySession) {

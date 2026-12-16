@@ -161,6 +161,7 @@ class SupabaseAuthManager:
                     "apikey": anon_key,
                     "Authorization": f"Bearer {token}",
                 },
+                timeout=6.0,
             )
         except httpx.HTTPError as exc:
             raise HTTPException(
@@ -447,6 +448,7 @@ class SupabaseAuthManager:
                     "p_chunks": int(chunks),
                     "p_docs": int(docs),
                 },
+                timeout=4.0,
             )
             if rpc_resp.status_code in (200, 204):
                 return

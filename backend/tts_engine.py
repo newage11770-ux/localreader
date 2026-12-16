@@ -128,11 +128,42 @@ class AudioBytesLRUCache:
 
 
 _CONCURRENCY = max(1, min(8, int(os.environ.get("LOCALREADER_CONCURRENCY", "2"))))
-_chunk_cache = ChunkLRUCache(max_items=20)
-_audio_bytes_cache = AudioBytesLRUCache(max_items=24)
+_chunk_cache = ChunkLRUCache(max_items=24)
+_audio_bytes_cache = AudioBytesLRUCache(max_items=28)
 _chunk_synth_semaphore = asyncio.Semaphore(_CONCURRENCY)
 _voices_cache: dict[str, Any] = {"ts": 0.0, "data": None}
 _VOICES_TTL_SECONDS = 1800.0
+
+# Shared aiohttp connector prevents "Unclosed connector" & 30s "SSL shutdown timed out" in aiohttp 3.14+
+_edge_connector: aiohttp.TCPConnector | None = None
+_EDGE_CHUNK_TIMEOUT_SEC = float(os.environ.get("LOCALREADER_EDGE_TIMEOUT_SEC", "7.5"))
+_EDGE_CHUNK_RETRIES = int(os.environ.get("LOCALREADER_EDGE_RETRIES", "1"))
+_EDGE_COOLDOWN_SEC = float(os.environ.get("LOCALREADER_EDGE_COOLDOWN_SEC", "30.0"))
+_voice_failures: dict[str, int] = {}
+_voice_cooldown_until: dict[str, float] = {}
+
+
+def _get_edge_connector() -> aiohttp.TCPConnector:
+    global _edge_connector
+    if _edge_connector is None or _edge_connector.closed:
+        # Prefer IPv4 on Windows to avoid IPv6 Happy-Eyeballs delay; auto-select on Linux/Render.
+        # Reusing one connector cleanly avoids aiohttp 3.14 "Unclosed connector" + 30s SSL shutdown timeouts.
+        kwargs: dict[str, Any] = {
+            "limit": 16,
+            "ttl_dns_cache": 300,
+            "enable_cleanup_closed": True,
+        }
+        if os.name == "nt":
+            kwargs["family"] = socket.AF_INET
+        _edge_connector = aiohttp.TCPConnector(**kwargs)
+    return _edge_connector
+
+
+async def close_edge_connector() -> None:
+    global _edge_connector
+    if _edge_connector is not None and not _edge_connector.closed:
+        await _edge_connector.close()
+    _edge_connector = None
 
 
 def get_cached_audio_entry(audio_id: str) -> tuple[bytes, str] | None:
@@ -230,11 +261,12 @@ async def get_available_voices(force_refresh: bool = False) -> dict[str, Any]:
 
     try:
         try:
-            raw_voices = await edge_tts.list_voices(
-                connector=aiohttp.TCPConnector(family=socket.AF_INET)
+            raw_voices = await asyncio.wait_for(
+                edge_tts.list_voices(connector=_get_edge_connector()),
+                timeout=10.0,
             )
         except Exception:
-            raw_voices = await edge_tts.list_voices()
+            raw_voices = await asyncio.wait_for(edge_tts.list_voices(), timeout=10.0)
         formatted = [_format_voice_entry(v) for v in raw_voices]
         # Ensure all 7 pinned voices appear even if upstream list changes slightly
         present = {v["short_name"] for v in formatted}
@@ -318,7 +350,7 @@ async def _collect_edge_stream(
         rate=rate,
         boundary=boundary_mode,
         connector=connector,
-        connect_timeout=min(8, max(3, int(timeout_sec))),
+        connect_timeout=min(5, max(3, int(timeout_sec))),
         receive_timeout=max(5, int(timeout_sec)),
     )
     audio_parts: list[bytes] = []
@@ -354,21 +386,15 @@ async def _stream_edge_tts(
     voice: str,
     rate: str = "+0%",
     with_boundaries: bool = True,
-    retries: int = 2,
-    timeout_sec: float = 10.0,
+    retries: int = _EDGE_CHUNK_RETRIES,
+    timeout_sec: float = _EDGE_CHUNK_TIMEOUT_SEC,
 ) -> tuple[bytes, list[dict[str, Any]], str]:
-    """Run edge-tts Communicate.stream() with strict per-attempt timeout and retry resilience."""
+    """Run edge-tts Communicate.stream() with tight per-attempt timeout and fast retry."""
     last_err: Exception | None = None
     boundary_mode = "WordBoundary" if with_boundaries else "SentenceBoundary"
 
     for attempt in range(retries + 1):
-        # Prefer IPv4 connector on Windows to avoid IPv6 Happy-Eyeballs latency (~2.5x faster start);
-        # fall back to system default connector on final retry for IPv6-only networks.
-        connector = (
-            aiohttp.TCPConnector(family=socket.AF_INET)
-            if attempt < retries
-            else None
-        )
+        connector = _get_edge_connector() if attempt == 0 else None
         try:
             return await asyncio.wait_for(
                 _collect_edge_stream(
@@ -382,16 +408,13 @@ async def _stream_edge_tts(
                 timeout=timeout_sec,
             )
         except asyncio.TimeoutError:
-            last_err = TimeoutError(f"edge-tts timed out after {timeout_sec:.0f}s")
+            last_err = TimeoutError(f"edge-tts timed out after {timeout_sec:.1f}s")
             if attempt < retries:
-                await asyncio.sleep(0.25 * (attempt + 1))
+                await asyncio.sleep(0.2)
         except Exception as exc:
             last_err = exc
             if attempt < retries:
-                await asyncio.sleep(0.25 * (attempt + 1))
-        finally:
-            if connector is not None and not connector.closed:
-                await connector.close()
+                await asyncio.sleep(0.2)
 
     raise RuntimeError(f"TTS synthesis failed after {retries + 1} attempts: {last_err}") from last_err
 
@@ -490,27 +513,49 @@ async def synthesize_chunk(
             boundary_type = "WordBoundary"
             provider = "piper"
         else:
-            try:
-                audio_bytes, boundaries, boundary_type = await _stream_edge_tts(
-                    text=cleaned,
-                    voice=voice,
-                    rate=rate,
-                    with_boundaries=True,
-                    retries=2,
-                    timeout_sec=15.0,
-                )
-                mime_type = "audio/mpeg"
-                provider = "edge-tts"
-            except Exception as edge_err:
-                # Seamless automatic self-hosted Piper neural backup if Microsoft throttles/blocks
-                if piper_backup.is_available():
-                    audio_bytes, boundaries, _model = await piper_backup.synthesize(cleaned, voice)
-                    mime_type = "audio/wav"
-                    boundary_type = "WordBoundary"
-                    provider = "piper-backup"
-                    used_fallback = True
-                else:
-                    raise edge_err
+            now_mono = time.monotonic()
+            fails = _voice_failures.get(voice, 0)
+            cooldown_until = _voice_cooldown_until.get(voice, 0.0)
+            skip_edge = piper_backup.is_available() and fails >= 2 and now_mono < cooldown_until
+            if skip_edge:
+                audio_bytes, boundaries, _model = await piper_backup.synthesize(cleaned, voice)
+                mime_type = "audio/wav"
+                boundary_type = "WordBoundary"
+                provider = "piper-backup"
+                used_fallback = True
+            else:
+                try:
+                    audio_bytes, boundaries, boundary_type = await _stream_edge_tts(
+                        text=cleaned,
+                        voice=voice,
+                        rate=rate,
+                        with_boundaries=True,
+                        retries=_EDGE_CHUNK_RETRIES,
+                        timeout_sec=_EDGE_CHUNK_TIMEOUT_SEC,
+                    )
+                    _voice_failures[voice] = 0
+                    _voice_cooldown_until.pop(voice, None)
+                    mime_type = "audio/mpeg"
+                    provider = "edge-tts"
+                except Exception as edge_err:
+                    new_fails = fails + 1
+                    _voice_failures[voice] = new_fails
+                    if new_fails >= 2:
+                        _voice_cooldown_until[voice] = time.monotonic() + _EDGE_COOLDOWN_SEC
+                    print(
+                        f"[TTS] edge-tts fallback -> piper "
+                        f"(voice={voice}, failures={new_fails}, err={type(edge_err).__name__}: {edge_err})",
+                        flush=True,
+                    )
+                    # Seamless automatic self-hosted Piper neural backup if Microsoft throttles/times out
+                    if piper_backup.is_available():
+                        audio_bytes, boundaries, _model = await piper_backup.synthesize(cleaned, voice)
+                        mime_type = "audio/wav"
+                        boundary_type = "WordBoundary"
+                        provider = "piper-backup"
+                        used_fallback = True
+                    else:
+                        raise edge_err
 
     effective_id = f"{audio_id[:18]}fb0001" if used_fallback else audio_id
     _audio_bytes_cache.set(effective_id, audio_bytes, mime_type)

@@ -37,6 +37,10 @@ alter table public.beta_waitlist enable row level security;
 revoke all on table public.beta_users from anon, authenticated;
 revoke all on table public.beta_waitlist from anon, authenticated;
 
+grant usage on schema public to service_role;
+grant all privileges on table public.beta_users to service_role;
+grant all privileges on table public.beta_waitlist to service_role;
+
 -- 4. Atomic usage counter helper (callable ONLY by service_role)
 create or replace function public.increment_beta_usage(
   p_email text,

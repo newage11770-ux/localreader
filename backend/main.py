@@ -7,6 +7,7 @@ import ipaddress
 import os
 import re
 import tempfile
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -37,6 +38,7 @@ from .piper_fallback import piper_backup, trim_process_memory
 from .supabase_auth import get_public_auth_config, is_auth_enabled, supabase_auth
 from .tts_engine import (
     DEFAULT_VOICE,
+    close_edge_connector,
     export_full_mp3,
     get_available_voices,
     get_cached_audio_entry,
@@ -144,6 +146,7 @@ async def lifespan(_app: FastAPI):
     try:
         yield
     finally:
+        await close_edge_connector()
         await supabase_auth.aclose()
 
 
@@ -158,6 +161,7 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-TTS-Engine", "X-TTS-Ms"],
 )
 
 
@@ -180,7 +184,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "app": "LocalReader",
-        "version": "1.3.0",
+        "version": "1.3.1",
         "auth_enabled": is_auth_enabled(),
         "rss_mb": _read_rss_mb(),
         "piper_backup_available": piper_backup.is_available(),
@@ -239,7 +243,8 @@ async def list_voices(refresh: bool = Query(default=False)) -> dict[str, Any]:
 
 
 @app.post("/api/tts/chunk")
-async def tts_chunk(req: TTSChunkRequest, request: Request) -> dict[str, Any]:
+async def tts_chunk(req: TTSChunkRequest, request: Request, response: Response) -> dict[str, Any]:
+    t0 = time.perf_counter()
     user = await supabase_auth.require_beta_access(request)
     chunk_rate_limiter.check(get_client_ip(request))
     try:
@@ -248,10 +253,33 @@ async def tts_chunk(req: TTSChunkRequest, request: Request) -> dict[str, Any]:
             voice=req.voice,
             rate=req.rate,
         )
+        elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+        provider = result.get("provider", "none")
+        if result.get("cached"):
+            engine_tag = "cache"
+        elif provider == "edge-tts":
+            engine_tag = "edge"
+        elif provider in ("piper", "piper-backup"):
+            engine_tag = "piper"
+        else:
+            engine_tag = "none"
+
+        response.headers["X-TTS-Engine"] = engine_tag
+        response.headers["X-TTS-Ms"] = str(elapsed_ms)
+
         if not result.get("empty"):
+            # Strictly fire-and-forget async task so Supabase never blocks audio delivery
             supabase_auth.schedule_usage_increment(user, chunks=1)
+
+        print(
+            f"[TTS] chunk={req.chunk_index} engine={engine_tag} ms={elapsed_ms} "
+            f"chars={len(req.text)} voice={req.voice} provider={provider}",
+            flush=True,
+        )
         return {
             **result,
+            "engine": engine_tag,
+            "synth_ms": elapsed_ms,
             "chunk_index": req.chunk_index,
             "voice": req.voice,
         }

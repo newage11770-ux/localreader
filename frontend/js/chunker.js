@@ -5,9 +5,10 @@
 (function (global) {
   "use strict";
 
-  const FIRST_CHUNK_MAX = 320;
-  const NORMAL_CHUNK_MAX = 720;
-  const HARD_CHUNK_MAX = 960;
+  // Sentence-sized chunks (~140-180 chars) keep both edge-tts (<1s) and 0.1 vCPU fallback fast
+  const FIRST_CHUNK_MAX = 140;
+  const NORMAL_CHUNK_MAX = 180;
+  const HARD_CHUNK_MAX = 230;
 
   // Compact chunks for self-hosted Piper CPU voices (keeps 0.1 vCPU fast and RAM low)
   const PIPER_FIRST_MAX = 110;

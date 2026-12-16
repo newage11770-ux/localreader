@@ -570,6 +570,15 @@
 
   async function getAccessToken() {
     if (!authConfig.enabled) return null;
+    // Fast-path: return in-memory JWT in 0ms when it has >60s left before expiry
+    if (
+      currentSession &&
+      currentSession.access_token &&
+      currentSession.expires_at &&
+      currentSession.expires_at * 1000 - Date.now() > 60000
+    ) {
+      return currentSession.access_token;
+    }
     if (supabaseClient) {
       try {
         const { data } = await supabaseClient.auth.getSession();
