@@ -238,10 +238,11 @@ def get_network_info(port: int = 8765, public_url: str | None = None) -> dict[st
             "port": port,
             "url": clean_url,
             "is_lan": False,
-            "interfaces": [{"ip": "HTTPS", "adapter": "Public Space", "url": clean_url}],
+            "is_cloud": True,
+            "interfaces": [{"ip": "HTTPS", "adapter": "Public Link", "url": clean_url}],
             "qr_svg": qr_svg,
             "qr_png_data_url": f"data:image/png;base64,{qr_png_b64}",
-            "firewall_command": "No firewall rule needed when hosted on Hugging Face Spaces.",
+            "firewall_command": "No firewall rule needed — this hosted link works on any phone over Wi-Fi or mobile data.",
         }
 
     primary_ip, interfaces = detect_local_ips()

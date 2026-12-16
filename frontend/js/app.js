@@ -469,6 +469,12 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
       if (daniel) return daniel;
     }
 
+    // On Android / Samsung, strongly prefer local on-device English voices over network voices
+    const localEnUS = pool.find((v) => v.localService && /^en[-_]us/i.test(v.lang || ""));
+    if (localEnUS) return localEnUS;
+    const localAny = pool.find((v) => v.localService);
+    if (localAny) return localAny;
+
     return pool[0];
   }
 
@@ -914,14 +920,45 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
 
   async function openConnectPhoneModal() {
     els.phoneModal.classList.remove("hidden");
-    els.qrContainer.innerHTML = `<div class="qr-loading">Detecting Wi-Fi IP...</div>`;
-    els.lanUrlText.textContent = "Loading...";
+    const isCloudOrigin =
+      window.location.protocol === "https:" &&
+      !/^(localhost|127\.0\.0\.1|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(
+        window.location.hostname
+      );
+    const modalTitle = document.getElementById("phone-modal-title");
+    const modalSub = modalTitle ? modalTitle.nextElementSibling : null;
+    const fwDetails = document.querySelector(".firewall-details");
+
+    if (modalTitle) {
+      modalTitle.textContent = isCloudOrigin ? "Open or Share on Any Phone" : "Connect Phone over Home Wi-Fi";
+    }
+    if (modalSub) {
+      modalSub.textContent = isCloudOrigin
+        ? "Scan this QR code with any iPhone or Android camera"
+        : "Point your iPhone or Android camera at this QR code";
+    }
+    if (fwDetails) {
+      fwDetails.classList.toggle("hidden", isCloudOrigin);
+    }
+
+    els.qrContainer.innerHTML = `<div class="qr-loading">${
+      isCloudOrigin ? "Generating QR code..." : "Detecting Wi-Fi IP..."
+    }</div>`;
+    els.lanUrlText.textContent = isCloudOrigin ? window.location.origin : "Loading...";
     els.interfacesRow.textContent = "";
 
+    const ctrl = new AbortController();
+    const timerId = setTimeout(() => ctrl.abort(), 6000);
+
     try {
-      const res = await fetch("/api/network-info");
+      const res = await fetch("/api/network-info", { signal: ctrl.signal });
+      clearTimeout(timerId);
       if (!res.ok) throw new Error("Could not fetch network info");
       const info = await res.json();
+
+      if (info.is_cloud && fwDetails) {
+        fwDetails.classList.add("hidden");
+      }
 
       els.qrContainer.innerHTML = info.qr_svg || `<img src="${info.qr_png_data_url}" alt="QR Code">`;
       els.lanUrlText.textContent = info.url;
@@ -952,8 +989,13 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
         }
       }
     } catch (_err) {
-      els.qrContainer.innerHTML = `<div class="qr-loading">Unable to detect local IP. Ensure server is running.</div>`;
+      clearTimeout(timerId);
       els.lanUrlText.textContent = window.location.origin;
+      els.qrContainer.innerHTML = `<div class="qr-loading">${
+        isCloudOrigin
+          ? "Backend API unavailable on this host — copy the URL below to share."
+          : "Unable to reach LocalReader server. Ensure Launch_Reader.bat is running on your PC."
+      }</div>`;
     }
   }
 

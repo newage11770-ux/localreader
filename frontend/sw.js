@@ -1,4 +1,4 @@
-const CACHE_NAME = "localreader-shell-v2";
+const CACHE_NAME = "localreader-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",

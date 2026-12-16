@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import tempfile
@@ -24,6 +25,7 @@ from .tts_engine import (
     DEFAULT_VOICE,
     export_full_mp3,
     get_available_voices,
+    get_cached_audio_bytes,
     synthesize_chunk,
 )
 
@@ -61,21 +63,30 @@ def _resolve_exports_dir() -> Path:
 EXPORTS_DIR = _resolve_exports_dir()
 
 
+def _is_local_or_private_host(hostname: str) -> bool:
+    h = (hostname or "").strip().lower().strip("[]")
+    if not h or h in ("localhost", "127.0.0.1", "0.0.0.0", "::1") or h.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+    except ValueError:
+        return False
+
+
 def _detect_public_url(request: Request | None = None) -> str | None:
-    """Return the public HTTPS URL when running on Hugging Face Spaces or behind a reverse proxy."""
-    space_host = (os.environ.get("SPACE_HOST") or "").strip()
-    if space_host:
-        return space_host if space_host.startswith("http") else f"https://{space_host}"
+    """Return the public HTTPS URL when hosted on Render, Railway, HF Spaces, Fly, or any domain."""
+    for env_key in ("SPACE_HOST", "RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val.rstrip("/") if val.startswith("http") else f"https://{val.rstrip('/')}"
 
     if request is not None:
         host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").strip()
         hostname = host.split(":")[0].lower()
-        if host and (
-            hostname.endswith(".hf.space")
-            or (IS_DOCKER and hostname not in ("localhost", "127.0.0.1", "0.0.0.0"))
-        ):
+        if host and not _is_local_or_private_host(hostname):
             proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
-            return f"{proto}://{host}"
+            return f"{proto}://{host}".rstrip("/")
     return None
 
 
@@ -157,6 +168,68 @@ async def tts_chunk(req: TTSChunkRequest) -> dict[str, Any]:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+@app.get("/api/tts/audio/{audio_id}")
+async def tts_audio_stream(audio_id: str, request: Request) -> Response:
+    """
+    Serve synthesized MP3 bytes over HTTP with full RFC 7233 Range / 206 Partial Content
+    support for rock-solid iOS Safari AVPlayer & Android MediaPlayer playback.
+    """
+    if not re.fullmatch(r"[a-f0-9]{16,64}", audio_id):
+        raise HTTPException(status_code=400, detail="Invalid audio ID.")
+
+    data = get_cached_audio_bytes(audio_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Audio chunk expired or not found.")
+
+    total = len(data)
+    range_header = request.headers.get("range")
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=3600",
+    }
+
+    if range_header:
+        m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if m:
+            start_s, end_s = m.group(1), m.group(2)
+            if start_s == "" and end_s != "":
+                suffix = int(end_s)
+                start = max(0, total - suffix)
+                end = total - 1
+            else:
+                start = int(start_s) if start_s else 0
+                end = int(end_s) if end_s else total - 1
+
+            if start >= total or start > end:
+                return Response(
+                    status_code=416,
+                    headers={**base_headers, "Content-Range": f"bytes */{total}"},
+                )
+
+            end = min(end, total - 1)
+            chunk = data[start : end + 1]
+            return Response(
+                content=chunk,
+                status_code=206,
+                media_type="audio/mpeg",
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Content-Length": str(len(chunk)),
+                },
+            )
+
+    return Response(
+        content=data,
+        status_code=200,
+        media_type="audio/mpeg",
+        headers={
+            **base_headers,
+            "Content-Length": str(total),
+        },
+    )
+
+
 def _safe_unlink(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
@@ -214,21 +287,23 @@ async def extract_file(file: UploadFile = File(...)) -> dict[str, Any]:
 @app.get("/api/network-info")
 async def network_info(
     request: Request,
-    port: int = Query(default=DEFAULT_PORT, ge=1, le=65535),
+    port: int | None = Query(default=None, ge=1, le=65535),
 ) -> dict[str, Any]:
-    return get_network_info(port=port, public_url=_detect_public_url(request))
+    effective_port = port or request.url.port or DEFAULT_PORT
+    return get_network_info(port=effective_port, public_url=_detect_public_url(request))
 
 
 @app.get("/api/network-info/qr.png")
 async def network_qr_png(
     request: Request,
     url: str | None = Query(default=None),
-    port: int = Query(default=DEFAULT_PORT, ge=1, le=65535),
+    port: int | None = Query(default=None, ge=1, le=65535),
 ) -> Response:
+    effective_port = port or request.url.port or DEFAULT_PORT
     target = (
         url.strip()
         if url
-        else get_network_info(port=port, public_url=_detect_public_url(request))["url"]
+        else get_network_info(port=effective_port, public_url=_detect_public_url(request))["url"]
     )
     png_bytes = generate_qr_png_bytes(target)
     return Response(

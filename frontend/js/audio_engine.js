@@ -1,21 +1,32 @@
 /**
  * Dual-Mode Studio Audio Engine for LocalReader
  * - Mode 1 (Online Default): FastAPI / edge-tts streaming with single persistent <audio>
- *   element (iOS Safari unlocked), 3-chunk lookahead prefetching, WordBoundary sync,
- *   and decoupled PCM waveform envelope decoding.
- * - Mode 2 (Offline Fallback): Built-in window.speechSynthesis with onboundary sync.
+ *   element, HTTP 206 Partial Content streaming + data/blob automatic fallback,
+ *   race-free iOS/Android audio unlock, silent-stall recovery, and WordBoundary sync.
+ * - Mode 2 (Offline Fallback): Built-in window.speechSynthesis with mobile-safe short
+ *   sub-utterances (fixes iOS/Samsung >250 char silent cutoff), Android cancel-delay fix,
+ *   explicit utter.lang binding, and onboundary sync.
  */
 (function (global) {
   "use strict";
 
-  // Tiny 0.05s valid silent PCM WAV data URI used strictly to unlock <audio> on iOS Safari
+  // Canonical 50ms 8kHz 8-bit PCM silent WAV (444 bytes, fmt=16) accepted universally by iOS & Android
   const SILENT_WAV_URI =
-    "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+    "data:audio/wav;base64,UklGRrQBAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YZABAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA";
 
   const PREFETCH_AHEAD = 2;
   const MAX_CACHE_ENTRIES = 60;
   const CHUNK_FETCH_TIMEOUT_MS = 10000;
   const MAX_FETCH_RETRIES = 2;
+
+  const UA = (typeof navigator !== "undefined" && navigator.userAgent) || "";
+  const IS_ANDROID = /Android/i.test(UA);
+  const IS_IOS =
+    /iPad|iPhone|iPod/i.test(UA) ||
+    (typeof navigator !== "undefined" &&
+      navigator.platform === "MacIntel" &&
+      navigator.maxTouchPoints > 1);
+  const IS_MOBILE = IS_ANDROID || IS_IOS || /Mobile/i.test(UA);
 
   function sleepWithSignal(ms, signal) {
     return new Promise((resolve, reject) => {
@@ -49,6 +60,54 @@
     return bytes;
   }
 
+  /**
+   * Break a chunk's words into short mobile-safe sub-utterances so iOS Safari and
+   * Samsung/Android speechSynthesis never hit silent >250-char truncation limits.
+   */
+  function buildOfflineSubSegments(words, maxChars) {
+    if (!words || !words.length) return [];
+    const segments = [];
+    let buf = [];
+    let len = 0;
+
+    const flush = () => {
+      if (!buf.length) return;
+      let cursor = 0;
+      const mapped = buf.map((w) => {
+        const copy = {
+          wordIndex: w.wordIndex,
+          text: w.text,
+          charStart: cursor,
+          charEnd: cursor + w.text.length,
+        };
+        cursor += w.text.length + 1;
+        return copy;
+      });
+      segments.push({
+        text: mapped.map((w) => w.text).join(" "),
+        words: mapped,
+      });
+      buf = [];
+      len = 0;
+    };
+
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      const addLen = w.text.length + 1;
+      if (len + addLen > maxChars && buf.length > 0) {
+        flush();
+      }
+      buf.push(w);
+      len += addLen;
+      // Prefer ending sub-utterance cleanly on sentence boundaries once reasonably filled
+      if (len >= Math.floor(maxChars * 0.55) && /[.!?…]["')\]”’]*$/.test(w.text)) {
+        flush();
+      }
+    }
+    flush();
+    return segments;
+  }
+
   class LocalReaderAudioEngine {
     constructor(audioElement, callbacks) {
       this.audio = audioElement;
@@ -65,29 +124,33 @@
       this.state = "idle"; // "idle" | "loading" | "playing" | "paused"
       this.activeChunkIndex = 0;
       this.activeWordIndex = 0;
-      this.activeSlice = null; // null or tail slice when jumped mid-chunk
+      this.activeSlice = null;
+      this.activeEntry = null;
       this.activeAligned = [];
       this.activeEnvelope = null;
 
       this.audioUnlocked = false;
       this.isPriming = false;
+      this.primeToken = 0;
       this.hasLoadedRealSrc = false;
       this.sessionId = 0;
 
-      // Online caching & prefetching
-      this.chunkCache = new Map(); // cacheKey -> { blobUrl, boundaries, boundaryType, envelope }
-      this.inFlight = new Map(); // cacheKey -> Promise
+      // Online caching, prefetching & stall recovery
+      this.chunkCache = new Map();
+      this.inFlight = new Map();
       this.activeAbort = null;
-      this.prefetchAborts = new Set(); // active AbortControllers for background prefetches
-      this.prefetchTimers = new Set(); // pending setTimeout IDs for staggered prefetches
+      this.prefetchAborts = new Set();
+      this.prefetchTimers = new Set();
+      this.stallWatchdogTimer = null;
+      this.activeSourceCandidates = [];
+      this.activeSourceIdx = 0;
 
       // Offline synthesis state
       this.offlineUtterance = null;
       this.offlineFallbackTimer = null;
+      this.offlineStartWatchdog = null;
+      this.offlineSpeakDelayTimer = null;
       this.offlinePulseUntil = 0;
-
-      // Decoded waveform AudioContext (never connected to <audio> output!)
-      this.decodeCtx = null;
 
       // 60fps word highlight & waveform RAF loop
       this.rafId = null;
@@ -96,27 +159,47 @@
       this._initMediaSession();
     }
 
+    _isRealAudioActive() {
+      return (
+        this.mode === "online" &&
+        this.hasLoadedRealSrc &&
+        !this.isPriming &&
+        this.audio.src !== SILENT_WAV_URI &&
+        this.audio.currentSrc !== SILENT_WAV_URI
+      );
+    }
+
+    _clearStallWatchdog() {
+      if (this.stallWatchdogTimer) {
+        clearTimeout(this.stallWatchdogTimer);
+        this.stallWatchdogTimer = null;
+      }
+    }
+
     _bindAudioEvents() {
       this.audio.addEventListener("playing", () => {
-        if (this.isPriming || this.mode !== "online") return;
-        this.audio.playbackRate = this.speed;
+        if (!this._isRealAudioActive()) return;
+        this.audio.muted = false;
         this.audio.volume = this.volume;
+        this.audio.defaultPlaybackRate = this.speed;
+        this.audio.playbackRate = this.speed;
         this._setState("playing");
         this._startRafLoop();
       });
 
       this.audio.addEventListener("pause", () => {
-        if (this.isPriming || this.mode !== "online") return;
+        if (!this._isRealAudioActive()) return;
         if (this.audio.ended) return;
         if (this.state === "playing") {
+          this._clearStallWatchdog();
           this._setState("paused");
         }
       });
 
       this.audio.addEventListener("loadedmetadata", () => {
-        if (this.isPriming || this.mode !== "online") return;
+        if (!this._isRealAudioActive()) return;
+        this.audio.defaultPlaybackRate = this.speed;
         this.audio.playbackRate = this.speed;
-        // If boundaries needed actual audio duration for fallback alignment, refresh them now
         if (
           this.activeSlice &&
           (!this.activeAligned.length || this._needsDurationAlignment) &&
@@ -134,15 +217,26 @@
       });
 
       this.audio.addEventListener("ended", () => {
-        if (this.isPriming || this.mode !== "online") return;
+        if (!this._isRealAudioActive()) return;
         if (this.state !== "playing" && this.state !== "loading") return;
+        this._clearStallWatchdog();
         this._handleChunkEnded(this.sessionId);
       });
 
       this.audio.addEventListener("error", () => {
-        if (this.isPriming || this.mode !== "online") return;
+        if (!this._isRealAudioActive()) return;
         if (this.state === "idle") return;
-        this._emitStatus("Audio playback error — retrying or check connection", "error");
+        this._clearStallWatchdog();
+
+        // Automatically try next source candidate (e.g. HTTP 206 -> data URI -> blob URL)
+        const mySession = this.sessionId;
+        if (this.activeSourceIdx + 1 < this.activeSourceCandidates.length) {
+          this.activeSourceIdx++;
+          this._attemptPlayCurrentCandidate(mySession).catch(() => {});
+          return;
+        }
+
+        this._emitStatus("Audio playback error — tap Play to retry", "error");
         this._setState("paused");
       });
     }
@@ -155,16 +249,17 @@
         navigator.mediaSession.setActionHandler("stop", () => this.stop());
         navigator.mediaSession.setActionHandler("previoustrack", () => this.prevParagraph());
         navigator.mediaSession.setActionHandler("nexttrack", () => this.nextParagraph());
-      } catch (_err) {
-        // Ignore unsupported media session actions
-      }
+      } catch (_err) {}
     }
 
     _updateMediaSessionMetadata() {
       if (!("mediaSession" in navigator) || typeof MediaMetadata === "undefined") return;
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
-          title: this.doc && this.doc.wordCount ? `LocalReader (${this.doc.wordCount.toLocaleString()} words)` : "LocalReader Studio",
+          title:
+            this.doc && this.doc.wordCount
+              ? `LocalReader (${this.doc.wordCount.toLocaleString()} words)`
+              : "LocalReader Studio",
           artist: this.mode === "online" ? this.onlineVoice : "Offline System Voice",
           album: "LocalReader",
           artwork: [
@@ -174,44 +269,48 @@
         });
         navigator.mediaSession.playbackState =
           this.state === "playing" ? "playing" : this.state === "paused" ? "paused" : "none";
-      } catch (_err) {
-        // Safe no-op
-      }
+      } catch (_err) {}
     }
 
     /**
      * MUST be called synchronously inside user click/tap handlers to unlock
-     * the persistent HTML5 <audio> element on iOS Safari.
+     * the persistent HTML5 <audio> element on iOS Safari & Android Chrome.
+     * Guarded strictly against double-invocation races.
      */
     unlockAudio() {
       if (this.mode !== "online") return;
-      if (this.audioUnlocked && this.hasLoadedRealSrc) return;
+      if (this.audioUnlocked || this.isPriming || this.hasLoadedRealSrc) return;
 
+      const myPrime = ++this.primeToken;
+      this.isPriming = true;
       try {
-        if (!this.hasLoadedRealSrc) {
-          this.isPriming = true;
-          this.audio.src = SILENT_WAV_URI;
-          this.audio.volume = this.volume;
-          const p = this.audio.play();
-          if (p && typeof p.then === "function") {
-            p.then(() => {
-              if (this.isPriming) {
+        this.audio.muted = false;
+        this.audio.volume = this.volume;
+        this.audio.src = SILENT_WAV_URI;
+        const p = this.audio.play();
+        if (p && typeof p.then === "function") {
+          p.then(() => {
+            if (myPrime !== this.primeToken) return;
+            if (this.isPriming && !this.hasLoadedRealSrc) {
+              try {
                 this.audio.pause();
-                this.isPriming = false;
-              }
-              this.audioUnlocked = true;
-            }).catch(() => {
+                this.audio.currentTime = 0;
+              } catch (_e) {}
               this.isPriming = false;
-            });
-          } else {
-            this.isPriming = false;
+            }
             this.audioUnlocked = true;
-          }
+          }).catch(() => {
+            if (myPrime !== this.primeToken) return;
+            this.isPriming = false;
+          });
         } else {
+          this.isPriming = false;
           this.audioUnlocked = true;
         }
       } catch (_err) {
-        this.isPriming = false;
+        if (myPrime === this.primeToken) {
+          this.isPriming = false;
+        }
       }
     }
 
@@ -246,12 +345,13 @@
         this.mode === "online" && (this.state === "playing" || this.state === "loading");
       const resumeWord = this.activeWordIndex;
 
-      // Immediately invalidate current session, halt audio, and abort all active & prefetch fetches
       this.sessionId++;
+      this._clearStallWatchdog();
       this._resetPrefetchQueue();
       this._stopRafLoop();
       if (this.mode === "online") {
         try {
+          this.primeToken++;
           this.isPriming = false;
           this.audio.pause();
         } catch (_err) {}
@@ -282,9 +382,9 @@
       const clamped = Math.max(0.75, Math.min(2.0, Number(newSpeed) || 1.0));
       this.speed = Math.round(clamped * 100) / 100;
       if (this.mode === "online") {
+        this.audio.defaultPlaybackRate = this.speed;
         this.audio.playbackRate = this.speed;
       } else if (this.mode === "offline" && this.state === "playing") {
-        // Offline speechSynthesis requires restarting current utterance for new rate
         this.jumpToWord(this.activeWordIndex, true);
       }
       this._emitProgress();
@@ -293,6 +393,7 @@
     setVolume(newVolume) {
       const clamped = Math.max(0, Math.min(1, Number(newVolume)));
       this.volume = clamped;
+      this.audio.muted = clamped <= 0.001;
       this.audio.volume = clamped;
     }
 
@@ -306,6 +407,7 @@
       this.chunkCache.clear();
       this.inFlight.clear();
       this.hasLoadedRealSrc = false;
+      this.activeEntry = null;
     }
 
     playOrResume() {
@@ -317,43 +419,62 @@
       }
 
       if (this.mode === "online") {
-        if (this.state === "paused" && this.hasLoadedRealSrc && this.audio.src && !this.audio.ended) {
-          this.audio.playbackRate = this.speed;
+        // Fast synchronous resume inside user tap when real chunk audio is already loaded
+        if (
+          this.state === "paused" &&
+          this.hasLoadedRealSrc &&
+          this.audio.src &&
+          this.audio.src !== SILENT_WAV_URI &&
+          !this.audio.ended
+        ) {
+          const mySession = ++this.sessionId;
+          this.audio.muted = this.volume <= 0.001;
           this.audio.volume = this.volume;
+          this.audio.defaultPlaybackRate = this.speed;
+          this.audio.playbackRate = this.speed;
           const playPromise = this.audio.play();
-          if (playPromise && typeof playPromise.catch === "function") {
-            playPromise.catch(() => {
-              this.jumpToWord(this.activeWordIndex, true);
-            });
+          if (playPromise && typeof playPromise.then === "function") {
+            playPromise
+              .then(() => {
+                if (mySession !== this.sessionId) return;
+                this.audioUnlocked = true;
+                this._setState("playing");
+                this._emitStatus("Playing · Neural AI", "playing");
+                this._startRafLoop();
+                this._armStallWatchdog(mySession);
+                if (this.activeSlice) {
+                  this._prefetchUpcoming(this.activeSlice.chunkId, mySession);
+                }
+              })
+              .catch(() => {
+                if (mySession !== this.sessionId) return;
+                this.jumpToWord(this.activeWordIndex, true);
+              });
+          } else {
+            this._setState("playing");
+            this._startRafLoop();
           }
-          this._setState("playing");
-          this._startRafLoop();
           return;
         }
         this.unlockAudio();
         this.jumpToWord(this.activeWordIndex, true);
       } else {
-        // Offline system voice mode
-        if (this.state === "paused") {
-          // Restarting cleanly from the exact active word avoids Chromium speechSynthesis pause stalls
-          this.jumpToWord(this.activeWordIndex, true);
-          return;
-        }
+        // Offline system voice mode: start directly inside tap gesture
         this.jumpToWord(this.activeWordIndex, true);
       }
     }
 
     pause() {
       if (this.state !== "playing" && this.state !== "loading") return;
+      this.sessionId++;
+      this._clearStallWatchdog();
       if (this.mode === "online") {
-        this.sessionId++;
         this._resetPrefetchQueue();
         this.audio.pause();
         this._stopRafLoop();
         this._setState("paused");
         this._emitStatus("Paused · Neural AI", "info");
       } else {
-        this.sessionId++;
         this._cancelOfflineSpeech();
         this._stopRafLoop();
         this._setState("paused");
@@ -363,25 +484,29 @@
 
     stop(silent = false) {
       this.sessionId++;
+      this._clearStallWatchdog();
       this._resetPrefetchQueue();
       this._cancelOfflineSpeech();
       this._stopRafLoop();
 
       try {
+        this.primeToken++;
         this.isPriming = false;
         this.audio.pause();
         if (this.hasLoadedRealSrc) {
           this.audio.currentTime = 0;
         }
-      } catch (_err) {
-        // Ignore reset errors
-      }
+      } catch (_err) {}
+
       this.hasLoadedRealSrc = false;
       this.activeChunkIndex = 0;
       this.activeWordIndex = 0;
       this.activeSlice = null;
+      this.activeEntry = null;
       this.activeAligned = [];
       this.activeEnvelope = null;
+      this.activeSourceCandidates = [];
+      this.activeSourceIdx = 0;
 
       this._setState("idle");
       if (!silent) {
@@ -404,8 +529,7 @@
       const chunk = this.doc.chunks[wordObj.chunkIndex];
       if (!chunk) return;
 
-      // Fast-path: if already playing/paused on this EXACT chunk in online mode
-      // and we already have aligned boundaries for this exact word, seek in 0ms!
+      // Fast-path: already loaded on this exact chunk in online mode -> seek in 0ms
       if (
         this.mode === "online" &&
         this.hasLoadedRealSrc &&
@@ -417,14 +541,24 @@
         if (hit) {
           this.activeWordIndex = safeIdx;
           this.audio.currentTime = Math.max(0, hit.offset_ms / 1000);
-          this.audio.playbackRate = this.speed;
+          this.audio.muted = this.volume <= 0.001;
           this.audio.volume = this.volume;
+          this.audio.defaultPlaybackRate = this.speed;
+          this.audio.playbackRate = this.speed;
           this._emitWord(safeIdx);
           this._emitProgress();
           if (autoPlay) {
-            this.audio.play().catch(() => {});
-            this._setState("playing");
-            this._startRafLoop();
+            const p = this.audio.play();
+            if (p && typeof p.then === "function") {
+              p.then(() => {
+                this._setState("playing");
+                this._emitStatus("Playing · Neural AI", "playing");
+                this._startRafLoop();
+              }).catch(() => {
+                this._setState("paused");
+                this._emitStatus("Tap Play to hear audio", "info");
+              });
+            }
           }
           return;
         }
@@ -436,6 +570,7 @@
 
       this.sessionId++;
       const mySession = this.sessionId;
+      this._clearStallWatchdog();
       this._resetPrefetchQueue();
       this._cancelOfflineSpeech();
 
@@ -463,14 +598,12 @@
       const curParaIdx = curWord ? curWord.paragraphIndex : 0;
       const curPara = this.doc.paragraphs[curParaIdx];
 
-      // If more than 2 words into current paragraph, restart current paragraph; else go to previous
       let targetParaIdx = curParaIdx;
       if (!curPara || this.activeWordIndex <= curPara.startWordIndex + 2) {
         targetParaIdx = Math.max(0, curParaIdx - 1);
       }
       const targetWord = this.doc.paragraphs[targetParaIdx].startWordIndex;
-      const shouldPlay = this.state === "playing" || this.state === "loading";
-      this.jumpToWord(targetWord, shouldPlay || true);
+      this.jumpToWord(targetWord, true);
     }
 
     nextParagraph() {
@@ -600,7 +733,11 @@
             throw abortErr;
           }
 
-          if (attempt > 0 && !isPrefetch && (expectedSession === null || expectedSession === this.sessionId)) {
+          if (
+            attempt > 0 &&
+            !isPrefetch &&
+            (expectedSession === null || expectedSession === this.sessionId)
+          ) {
             this._emitStatus(
               `Retrying neural audio (${attempt + 1}/${MAX_FETCH_RETRIES + 1})...`,
               "loading"
@@ -635,9 +772,11 @@
           throw abortErr;
         }
 
-        if (data.empty || !data.audio_base64) {
+        if (data.empty || (!data.audio_base64 && !data.audio_url)) {
           const emptyEntry = {
             empty: true,
+            audioUrl: "",
+            dataUrl: "",
             blobUrl: null,
             boundaries: [],
             boundaryType: "WordBoundary",
@@ -647,12 +786,21 @@
           return emptyEntry;
         }
 
-        const bytes = base64ToUint8Array(data.audio_base64);
-        const blob = new Blob([bytes], { type: data.mime_type || "audio/mpeg" });
-        const blobUrl = URL.createObjectURL(blob);
+        const mime = data.mime_type || "audio/mpeg";
+        let blobUrl = null;
+        let dataUrl = "";
+        let bytes = null;
+        if (data.audio_base64) {
+          bytes = base64ToUint8Array(data.audio_base64);
+          const blob = new Blob([bytes], { type: mime });
+          blobUrl = URL.createObjectURL(blob);
+          dataUrl = `data:${mime};base64,${data.audio_base64}`;
+        }
 
         const entry = {
           empty: false,
+          audioUrl: data.audio_url || "",
+          dataUrl,
           blobUrl,
           boundaries: Array.isArray(data.boundaries) ? data.boundaries : [],
           boundaryType: data.boundary_type || "WordBoundary",
@@ -660,8 +808,11 @@
         };
         this._storeCache(key, entry);
 
-        // Decode audio RMS waveform asynchronously without blocking playback
-        this._decodeEnvelopeAsync(bytes.buffer.slice(0), entry);
+        // Only decode PCM waveform envelope on Desktop using OfflineAudioContext
+        // (NEVER instantiate live AudioContext on iOS/Android so hardware audio routing stays clean!)
+        if (!IS_MOBILE && bytes) {
+          this._decodeEnvelopeDesktopAsync(bytes.buffer.slice(0), entry);
+        }
 
         return entry;
       })();
@@ -693,14 +844,12 @@
       }
     }
 
-    _decodeEnvelopeAsync(arrayBuffer, entry) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (!AudioCtx) return;
+    _decodeEnvelopeDesktopAsync(arrayBuffer, entry) {
+      const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if (!OfflineCtx) return;
       try {
-        if (!this.decodeCtx) {
-          this.decodeCtx = new AudioCtx();
-        }
-        this.decodeCtx
+        const ctx = new OfflineCtx(1, 1, 24000);
+        ctx
           .decodeAudioData(arrayBuffer)
           .then((audioBuf) => {
             const ch = audioBuf.getChannelData(0);
@@ -713,7 +862,6 @@
               const start = b * samplesPerBin;
               const end = Math.min(ch.length, start + samplesPerBin);
               let sumSq = 0;
-              // Stride by 4 for ultra-fast decoding on mobile
               let count = 0;
               for (let i = start; i < end; i += 4) {
                 const v = ch[i];
@@ -732,12 +880,72 @@
               this.activeEnvelope = entry.envelope;
             }
           })
-          .catch(() => {
-            // Completely safe fallback to speech-cadence waveform
-          });
-      } catch (_err) {
-        // Safe ignore
+          .catch(() => {});
+      } catch (_err) {}
+    }
+
+    _buildSourceCandidates(entry) {
+      const list = [];
+      // Prefer HTTP 206 byte-range endpoint first on mobile (iOS AVPlayer & Android MediaPlayer native)
+      if (entry.audioUrl) list.push(entry.audioUrl);
+      if (entry.blobUrl) list.push(entry.blobUrl);
+      if (entry.dataUrl) list.push(entry.dataUrl);
+      return list;
+    }
+
+    _armStallWatchdog(mySession) {
+      this._clearStallWatchdog();
+      const startTime = this.audio.currentTime || 0;
+      this.stallWatchdogTimer = setTimeout(() => {
+        if (mySession !== this.sessionId || this.mode !== "online" || this.state !== "playing") {
+          return;
+        }
+        // If playback claims to be playing yet currentTime did not advance at all,
+        // automatically switch to the next fallback source (data URI / blob URL).
+        const progressed = (this.audio.currentTime || 0) > startTime + 0.02 || this.audio.ended;
+        if (!progressed && this.activeSourceIdx + 1 < this.activeSourceCandidates.length) {
+          console.warn("[LocalReader] Audio source stalled at 0s — switching to fallback source");
+          this.activeSourceIdx++;
+          this._attemptPlayCurrentCandidate(mySession).catch(() => {});
+        }
+      }, 2200);
+    }
+
+    async _attemptPlayCurrentCandidate(mySession) {
+      const src = this.activeSourceCandidates[this.activeSourceIdx];
+      if (!src) throw new Error("No playable audio source available");
+
+      this._clearStallWatchdog();
+      this.primeToken++;
+      this.isPriming = false;
+      this.hasLoadedRealSrc = true;
+
+      try {
+        this.audio.pause();
+      } catch (_e) {}
+
+      this.audio.muted = this.volume <= 0.001;
+      this.audio.volume = this.volume;
+      this.audio.defaultPlaybackRate = this.speed;
+      this.audio.src = src;
+      this.audio.load();
+      try {
+        this.audio.currentTime = 0;
+      } catch (_e) {}
+      this.audio.playbackRate = this.speed;
+
+      const playPromise = this.audio.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        await playPromise;
       }
+
+      if (mySession !== this.sessionId) return;
+      this.audioUnlocked = true;
+      this.audio.playbackRate = this.speed;
+      this._setState("playing");
+      this._emitStatus("Playing · Neural AI", "playing");
+      this._startRafLoop();
+      this._armStallWatchdog(mySession);
     }
 
     async _playOnlineSlice(slice, mySession) {
@@ -762,7 +970,7 @@
 
         if (mySession !== this.sessionId) return;
 
-        if (entry.empty || !entry.blobUrl) {
+        if (entry.empty || (!entry.audioUrl && !entry.blobUrl && !entry.dataUrl)) {
           this._advanceChunk(mySession);
           return;
         }
@@ -782,25 +990,32 @@
           null
         );
 
-        // Swap src on the single persistent <audio> element (iOS Safari seamless!)
-        this.isPriming = false;
-        this.hasLoadedRealSrc = true;
-        this.audio.src = entry.blobUrl;
-        this.audio.playbackRate = this.speed;
-        this.audio.volume = this.volume;
+        this.activeSourceCandidates = this._buildSourceCandidates(entry);
+        this.activeSourceIdx = 0;
 
-        const playPromise = this.audio.play();
-        if (playPromise && typeof playPromise.then === "function") {
-          await playPromise;
+        // Try candidates in order if a non-autoplay load/decode error occurs
+        let playErr = null;
+        while (this.activeSourceIdx < this.activeSourceCandidates.length) {
+          try {
+            await this._attemptPlayCurrentCandidate(mySession);
+            playErr = null;
+            break;
+          } catch (err) {
+            if (mySession !== this.sessionId) return;
+            if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
+              playErr = err;
+              break;
+            }
+            playErr = err;
+            this.activeSourceIdx++;
+          }
+        }
+
+        if (playErr) {
+          throw playErr;
         }
 
         if (mySession !== this.sessionId) return;
-        this.audioUnlocked = true;
-        this._setState("playing");
-        this._emitStatus("Playing · Neural AI", "playing");
-        this._startRafLoop();
-
-        // Prefetch next chunks in background immediately after playback starts
         this._prefetchUpcoming(slice.chunkId, mySession);
       } catch (err) {
         if (mySession !== this.sessionId) return;
@@ -814,7 +1029,7 @@
         console.error("[LocalReader] Online TTS error:", err);
         this._setState("paused");
         if (err && err.name === "NotAllowedError") {
-          this._emitStatus("Tap Play to resume audio on iOS", "info");
+          this._emitStatus("Audio ready — tap Play to hear on speaker", "info");
         } else if (err && err.name === "TimeoutError") {
           this._emitStatus(
             "Online TTS timed out after retries — tap Play or switch to Offline System",
@@ -822,7 +1037,7 @@
           );
         } else {
           this._emitStatus(
-            "Online TTS unavailable — switch to Offline System mode or check Wi-Fi",
+            "Online TTS unavailable — switch to Offline System mode or check connection",
             "error"
           );
         }
@@ -841,7 +1056,6 @@
         const key = this._makeCacheKey(nextChunk.text, targetVoice);
         if (this.chunkCache.has(key) || this.inFlight.has(key)) continue;
 
-        // Slight stagger avoids saturating iOS Safari's per-host HTTP connection pool
         const timerId = setTimeout(() => {
           this.prefetchTimers.delete(timerId);
           if (
@@ -871,8 +1085,8 @@
       if (mySession !== this.sessionId || !this.doc) return;
       const nextId = this.activeChunkIndex + 1;
       if (nextId >= this.doc.chunks.length) {
-        // Finished reading entire document verbatim A-to-Z!
         this._stopRafLoop();
+        this._clearStallWatchdog();
         this.hasLoadedRealSrc = false;
         this.activeWordIndex = this.doc.words.length - 1;
         this._emitProgress(true);
@@ -909,12 +1123,39 @@
         clearInterval(this.offlineFallbackTimer);
         this.offlineFallbackTimer = null;
       }
+      if (this.offlineStartWatchdog) {
+        clearTimeout(this.offlineStartWatchdog);
+        this.offlineStartWatchdog = null;
+      }
+      if (this.offlineSpeakDelayTimer) {
+        clearTimeout(this.offlineSpeakDelayTimer);
+        this.offlineSpeakDelayTimer = null;
+      }
       this.offlineUtterance = null;
       if ("speechSynthesis" in window) {
         try {
-          window.speechSynthesis.cancel();
+          if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+            window.speechSynthesis.cancel();
+          }
         } catch (_err) {}
       }
+    }
+
+    _resolveOfflineVoice() {
+      if (!("speechSynthesis" in window)) return null;
+      const voices = window.speechSynthesis.getVoices() || [];
+      if (!voices.length) return null;
+      if (this.offlineVoiceURI) {
+        const exact = voices.find((v) => v.voiceURI === this.offlineVoiceURI);
+        if (exact) return exact;
+      }
+      // Fallback: prefer local English voice on mobile so offline TTS never picks a dead network voice
+      const localEn = voices.find(
+        (v) => v.localService && (v.lang || "").toLowerCase().startsWith("en")
+      );
+      if (localEn) return localEn;
+      const anyEn = voices.find((v) => (v.lang || "").toLowerCase().startsWith("en"));
+      return anyEn || voices[0];
     }
 
     _playOfflineSlice(slice, mySession) {
@@ -928,95 +1169,173 @@
         return;
       }
 
+      const wasBusy =
+        window.speechSynthesis.speaking || window.speechSynthesis.pending;
       this._cancelOfflineSpeech();
+
       this.activeSlice = slice;
       this.activeChunkIndex = slice.chunkId;
       this.activeEnvelope = null;
 
-      const utter = new SpeechSynthesisUtterance(slice.text);
-      utter.rate = this.speed;
-      utter.volume = this.volume;
-
-      const voices = window.speechSynthesis.getVoices();
-      if (this.offlineVoiceURI) {
-        const match = voices.find((v) => v.voiceURI === this.offlineVoiceURI);
-        if (match) utter.voice = match;
+      // Mobile browsers silently truncate SpeechSynthesis utterances > ~220 chars
+      const maxSegChars = IS_MOBILE ? 175 : 280;
+      const segments = buildOfflineSubSegments(slice.words, maxSegChars);
+      if (!segments.length) {
+        this._advanceChunk(mySession);
+        return;
       }
 
-      let gotNativeBoundary = false;
-
-      utter.onstart = () => {
+      const speakSegment = (segIdx) => {
         if (mySession !== this.sessionId) return;
-        this._setState("playing");
-        this._emitStatus("Playing · Offline System Voice", "playing");
-        this._startRafLoop();
+        if (segIdx >= segments.length) {
+          this._advanceChunk(mySession);
+          return;
+        }
 
-        // Fallback estimator in case an OS voice does not emit onboundary events
-        let fallbackCursor = 0;
-        const msPerWord = Math.max(120, Math.round(350 / this.speed));
-        this.offlineFallbackTimer = setInterval(() => {
-          if (mySession !== this.sessionId || gotNativeBoundary) {
-            clearInterval(this.offlineFallbackTimer);
-            this.offlineFallbackTimer = null;
-            return;
+        const seg = segments[segIdx];
+        const utter = new SpeechSynthesisUtterance(seg.text);
+        utter.rate = this.speed;
+        utter.volume = this.volume;
+
+        const chosenVoice = this._resolveOfflineVoice();
+        if (chosenVoice) {
+          utter.voice = chosenVoice;
+          utter.lang = chosenVoice.lang || "en-US";
+        } else {
+          utter.lang = "en-US";
+        }
+
+        let started = false;
+        let gotNativeBoundary = false;
+
+        if (this.offlineStartWatchdog) clearTimeout(this.offlineStartWatchdog);
+        this.offlineStartWatchdog = setTimeout(() => {
+          if (mySession !== this.sessionId || started) return;
+          this._cancelOfflineSpeech();
+          this._stopRafLoop();
+          this._setState("paused");
+          this._emitStatus(
+            "Phone offline voice did not start — check phone volume or switch to Online AI",
+            "error"
+          );
+        }, 4000);
+
+        utter.onstart = () => {
+          if (mySession !== this.sessionId) return;
+          started = true;
+          if (this.offlineStartWatchdog) {
+            clearTimeout(this.offlineStartWatchdog);
+            this.offlineStartWatchdog = null;
           }
-          if (fallbackCursor < slice.words.length) {
-            const w = slice.words[fallbackCursor++];
-            this.activeWordIndex = w.wordIndex;
-            this.offlinePulseUntil = performance.now() + 220;
-            this._emitWord(w.wordIndex);
+          this._setState("playing");
+          this._emitStatus("Playing · Offline System Voice", "playing");
+          this._startRafLoop();
+
+          // Highlight first word of segment immediately
+          if (seg.words.length) {
+            this.activeWordIndex = seg.words[0].wordIndex;
+            this.offlinePulseUntil = performance.now() + 260;
+            this._emitWord(this.activeWordIndex);
             this._emitProgress();
           }
-        }, msPerWord);
-      };
 
-      utter.onboundary = (ev) => {
-        if (mySession !== this.sessionId) return;
-        if (ev.name && ev.name !== "word") return;
-        gotNativeBoundary = true;
-        const charIdx = typeof ev.charIndex === "number" ? ev.charIndex : 0;
-
-        // Match charIndex against exact slice.words[i].charStart..charEnd
-        let matchedWord = slice.words[0];
-        for (let i = 0; i < slice.words.length; i++) {
-          const w = slice.words[i];
-          if (charIdx >= w.charStart && charIdx <= w.charEnd + 1) {
-            matchedWord = w;
-            break;
+          if (this.offlineFallbackTimer) {
+            clearInterval(this.offlineFallbackTimer);
+            this.offlineFallbackTimer = null;
           }
-          if (w.charStart <= charIdx) {
-            matchedWord = w;
-          } else {
-            break;
+          let fallbackCursor = 1;
+          const msPerWord = Math.max(120, Math.round(350 / this.speed));
+          this.offlineFallbackTimer = setInterval(() => {
+            if (mySession !== this.sessionId || gotNativeBoundary) {
+              clearInterval(this.offlineFallbackTimer);
+              this.offlineFallbackTimer = null;
+              return;
+            }
+            if (fallbackCursor < seg.words.length) {
+              const w = seg.words[fallbackCursor++];
+              this.activeWordIndex = w.wordIndex;
+              this.offlinePulseUntil = performance.now() + 220;
+              this._emitWord(w.wordIndex);
+              this._emitProgress();
+            }
+          }, msPerWord);
+        };
+
+        utter.onboundary = (ev) => {
+          if (mySession !== this.sessionId) return;
+          if (ev.name && ev.name !== "word") return;
+          gotNativeBoundary = true;
+          const charIdx = typeof ev.charIndex === "number" ? ev.charIndex : 0;
+
+          let matchedWord = seg.words[0];
+          for (let i = 0; i < seg.words.length; i++) {
+            const w = seg.words[i];
+            if (charIdx >= w.charStart && charIdx <= w.charEnd + 1) {
+              matchedWord = w;
+              break;
+            }
+            if (w.charStart <= charIdx) {
+              matchedWord = w;
+            } else {
+              break;
+            }
           }
-        }
-        if (matchedWord) {
-          this.activeWordIndex = matchedWord.wordIndex;
-          this.offlinePulseUntil = performance.now() + 260;
-          this._emitWord(matchedWord.wordIndex);
-          this._emitProgress();
-        }
+          if (matchedWord) {
+            this.activeWordIndex = matchedWord.wordIndex;
+            this.offlinePulseUntil = performance.now() + 260;
+            this._emitWord(matchedWord.wordIndex);
+            this._emitProgress();
+          }
+        };
+
+        utter.onend = () => {
+          if (mySession !== this.sessionId) return;
+          if (this.offlineStartWatchdog) {
+            clearTimeout(this.offlineStartWatchdog);
+            this.offlineStartWatchdog = null;
+          }
+          if (this.offlineFallbackTimer) {
+            clearInterval(this.offlineFallbackTimer);
+            this.offlineFallbackTimer = null;
+          }
+          speakSegment(segIdx + 1);
+        };
+
+        utter.onerror = (ev) => {
+          if (mySession !== this.sessionId) return;
+          if (this.offlineStartWatchdog) {
+            clearTimeout(this.offlineStartWatchdog);
+            this.offlineStartWatchdog = null;
+          }
+          if (this.offlineFallbackTimer) {
+            clearInterval(this.offlineFallbackTimer);
+            this.offlineFallbackTimer = null;
+          }
+          if (ev && (ev.error === "canceled" || ev.error === "interrupted")) return;
+          this._emitStatus(`Offline voice error: ${ev ? ev.error : "unknown"}`, "error");
+          this._setState("paused");
+        };
+
+        this.offlineUtterance = utter;
+        try {
+          if (window.speechSynthesis.paused) {
+            window.speechSynthesis.resume();
+          }
+        } catch (_e) {}
+        window.speechSynthesis.speak(utter);
       };
 
-      utter.onend = () => {
-        if (mySession !== this.sessionId) return;
-        if (this.offlineFallbackTimer) {
-          clearInterval(this.offlineFallbackTimer);
-          this.offlineFallbackTimer = null;
-        }
-        this._advanceChunk(mySession);
-      };
-
-      utter.onerror = (ev) => {
-        if (mySession !== this.sessionId) return;
-        if (ev && (ev.error === "canceled" || ev.error === "interrupted")) return;
-        this._emitStatus(`Offline voice error: ${ev ? ev.error : "unknown"}`, "error");
-        this._setState("paused");
-      };
-
-      this.offlineUtterance = utter;
       this._setState("loading");
-      window.speechSynthesis.speak(utter);
+      // On Android, wait briefly ONLY if cancel() just interrupted active speech;
+      // on fresh tap or iOS, speak synchronously inside the user tap gesture!
+      if (IS_ANDROID && wasBusy) {
+        this.offlineSpeakDelayTimer = setTimeout(() => {
+          this.offlineSpeakDelayTimer = null;
+          speakSegment(0);
+        }, 70);
+      } else {
+        speakSegment(0);
+      }
     }
 
     // ==================== 60FPS SYNC & WAVEFORM LOOP ====================
@@ -1034,6 +1353,7 @@
           const wordIdx = global.LocalReaderChunker.findWordAtTime(this.activeAligned, timeMs);
           if (wordIdx !== -1 && wordIdx !== this.activeWordIndex) {
             this.activeWordIndex = wordIdx;
+            this.offlinePulseUntil = performance.now() + 240;
             this._emitWord(wordIdx);
             this._emitProgress();
           }
@@ -1066,10 +1386,13 @@
           return this.activeEnvelope.values[idx];
         }
       }
-      // Smooth speech-cadence energy when envelope isn't decoded or in offline mode
+      // Organic speech-cadence energy driven by live WordBoundary pulses (zero AudioContext overhead!)
       const now = performance.now();
-      const pulse = this.mode === "offline" && now < this.offlinePulseUntil ? 0.85 : 0.45;
-      return Math.min(1, Math.max(0.12, pulse + 0.28 * Math.sin(now * 0.014) * Math.cos(now * 0.007)));
+      const pulse = now < this.offlinePulseUntil ? 0.82 : 0.44;
+      return Math.min(
+        1,
+        Math.max(0.12, pulse + 0.28 * Math.sin(now * 0.014) * Math.cos(now * 0.007))
+      );
     }
 
     // ==================== CALLBACK EMITTERS ====================

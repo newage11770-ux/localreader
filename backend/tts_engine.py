@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections import OrderedDict
+import hashlib
 import socket
 import time
 from typing import Any
@@ -103,9 +104,35 @@ class ChunkLRUCache:
             self._store.popitem(last=False)
 
 
+class AudioBytesLRUCache:
+    """Bounded in-memory LRU cache of raw MP3 bytes keyed by audio_id for HTTP Range streaming."""
+
+    def __init__(self, max_items: int = 96) -> None:
+        self._max_items = max_items
+        self._store: OrderedDict[str, bytes] = OrderedDict()
+
+    def get(self, audio_id: str) -> bytes | None:
+        item = self._store.get(audio_id)
+        if item is not None:
+            self._store.move_to_end(audio_id)
+        return item
+
+    def set(self, audio_id: str, data: bytes) -> None:
+        self._store[audio_id] = data
+        self._store.move_to_end(audio_id)
+        while len(self._store) > self._max_items:
+            self._store.popitem(last=False)
+
+
 _chunk_cache = ChunkLRUCache(max_items=64)
+_audio_bytes_cache = AudioBytesLRUCache(max_items=96)
 _voices_cache: dict[str, Any] = {"ts": 0.0, "data": None}
 _VOICES_TTL_SECONDS = 1800.0
+
+
+def get_cached_audio_bytes(audio_id: str) -> bytes | None:
+    """Retrieve synthesized MP3 bytes for HTTP 206 byte-range streaming on mobile."""
+    return _audio_bytes_cache.get(audio_id)
 
 
 def speed_to_rate_str(speed: float) -> str:
@@ -336,6 +363,8 @@ async def synthesize_chunk(
     cleaned = text.strip()
     if not cleaned or not has_speakable_content(cleaned):
         return {
+            "audio_id": "",
+            "audio_url": "",
             "audio_base64": "",
             "mime_type": "audio/mpeg",
             "boundaries": [],
@@ -344,9 +373,12 @@ async def synthesize_chunk(
             "byte_length": 0,
         }
 
+    audio_id = hashlib.sha256(f"{voice}|{rate}|{cleaned}".encode("utf-8")).hexdigest()[:24]
     cache_key = (cleaned, voice, rate)
     cached = _chunk_cache.get(cache_key)
     if cached is not None:
+        if _audio_bytes_cache.get(audio_id) is None and cached.get("audio_base64"):
+            _audio_bytes_cache.set(audio_id, base64.b64decode(cached["audio_base64"]))
         return cached
 
     audio_bytes, boundaries, boundary_type = await _stream_edge_tts(
@@ -358,7 +390,10 @@ async def synthesize_chunk(
         timeout_sec=10.0,
     )
 
+    _audio_bytes_cache.set(audio_id, audio_bytes)
     payload = {
+        "audio_id": audio_id,
+        "audio_url": f"/api/tts/audio/{audio_id}",
         "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
         "mime_type": "audio/mpeg",
         "boundaries": boundaries,
