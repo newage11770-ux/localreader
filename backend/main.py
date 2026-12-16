@@ -34,6 +34,7 @@ from .guardrails import (
 from .network_utils import generate_qr_png_bytes, get_network_info
 from .pdf_extractor import extract_document
 from .piper_fallback import piper_backup, trim_process_memory
+from .supabase_auth import get_public_auth_config, is_auth_enabled, supabase_auth
 from .tts_engine import (
     DEFAULT_VOICE,
     export_full_mp3,
@@ -125,7 +126,7 @@ async def lifespan(_app: FastAPI):
     print("  LocalReader Studio TTS Server")
     print("=" * 64)
     if IS_DOCKER:
-        print(f"  Mode        : Docker / Hugging Face Spaces (port {DEFAULT_PORT})")
+        print(f"  Mode        : Docker / Cloud (port {DEFAULT_PORT})")
         if public_url:
             print(f"  Public URL  : {public_url}")
         print(f"  Exports Dir : {EXPORTS_DIR}")
@@ -136,8 +137,14 @@ async def lifespan(_app: FastAPI):
         print("-" * 64)
         print("  If your iPhone cannot connect over Wi-Fi, run in PowerShell (Admin):")
         print(f"  {net['firewall_command']}")
+    print(
+        f"  Auth Gate   : {'Supabase Google OAuth (Enabled)' if is_auth_enabled() else 'Disabled (Local PC bypass)'}"
+    )
     print("=" * 64 + "\n")
-    yield
+    try:
+        yield
+    finally:
+        await supabase_auth.aclose()
 
 
 app = FastAPI(
@@ -173,7 +180,8 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "app": "LocalReader",
-        "version": "1.2.2",
+        "version": "1.3.0",
+        "auth_enabled": is_auth_enabled(),
         "rss_mb": _read_rss_mb(),
         "piper_backup_available": piper_backup.is_available(),
         "piper_models": [m["model"] for m in piper_backup.available_models()],
@@ -186,6 +194,45 @@ async def health() -> dict[str, Any]:
     }
 
 
+@app.get("/api/auth/config")
+async def auth_config() -> dict[str, Any]:
+    return get_public_auth_config()
+
+
+@app.post("/api/auth/register")
+async def auth_register(request: Request) -> dict[str, Any]:
+    return await supabase_auth.register_user(request)
+
+
+@app.get("/api/admin/stats")
+async def admin_stats(request: Request) -> dict[str, Any]:
+    await supabase_auth.require_admin(request)
+    stats = await supabase_auth.get_admin_stats()
+    return {
+        **stats,
+        "server": {
+            "rss_mb": _read_rss_mb(),
+            "cache": shared_disk_cache.stats(),
+            "piper_models": [m["model"] for m in piper_backup.available_models()],
+            "piper_loaded_model": piper_backup.loaded_model_name(),
+        },
+    }
+
+
+@app.get("/api/admin/export-csv")
+async def admin_export_csv(request: Request) -> Response:
+    await supabase_auth.require_admin(request)
+    csv_text = await supabase_auth.build_admin_csv()
+    return Response(
+        content="\ufeff" + csv_text,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="localreader_beta_users.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
 @app.get("/api/voices")
 async def list_voices(refresh: bool = Query(default=False)) -> dict[str, Any]:
     return await get_available_voices(force_refresh=refresh)
@@ -193,6 +240,7 @@ async def list_voices(refresh: bool = Query(default=False)) -> dict[str, Any]:
 
 @app.post("/api/tts/chunk")
 async def tts_chunk(req: TTSChunkRequest, request: Request) -> dict[str, Any]:
+    user = await supabase_auth.require_beta_access(request)
     chunk_rate_limiter.check(get_client_ip(request))
     try:
         result = await synthesize_chunk(
@@ -200,6 +248,8 @@ async def tts_chunk(req: TTSChunkRequest, request: Request) -> dict[str, Any]:
             voice=req.voice,
             rate=req.rate,
         )
+        if not result.get("empty"):
+            supabase_auth.schedule_usage_increment(user, chunks=1)
         return {
             **result,
             "chunk_index": req.chunk_index,
@@ -286,6 +336,7 @@ def _safe_unlink(path: Path) -> None:
 
 @app.post("/api/tts/export")
 async def tts_export(req: TTSExportRequest, request: Request) -> FileResponse:
+    await supabase_auth.require_beta_access(request)
     export_rate_limiter.check(get_client_ip(request))
     word_count = len([w for w in re.split(r"\s+", req.text.strip()) if w])
     enforce_export_word_limit(word_count)
@@ -325,6 +376,7 @@ async def tts_export(req: TTSExportRequest, request: Request) -> FileResponse:
 
 @app.post("/api/extract")
 async def extract_file(request: Request, file: UploadFile = File(...)) -> dict[str, Any]:
+    user = await supabase_auth.require_beta_access(request)
     upload_rate_limiter.check(get_client_ip(request))
     content = await file.read()
     if not content:
@@ -332,6 +384,7 @@ async def extract_file(request: Request, file: UploadFile = File(...)) -> dict[s
     enforce_upload_size(len(content))
     try:
         result = extract_document(file.filename or "document.txt", content)
+        supabase_auth.schedule_usage_increment(user, docs=1)
         return result
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -378,6 +431,16 @@ async def serve_index() -> FileResponse:
         FRONTEND_DIR / "index.html",
         media_type="text/html; charset=utf-8",
         headers={"Cache-Control": "no-cache"},
+    )
+
+
+@app.get("/admin", include_in_schema=False)
+@app.get("/admin/", include_in_schema=False)
+async def serve_admin() -> FileResponse:
+    return FileResponse(
+        FRONTEND_DIR / "admin.html",
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-store"},
     )
 
 

@@ -228,6 +228,17 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
 
     bindEvents();
     initOfflineVoices();
+
+    // Initialize Google OAuth + 50-student beta gate (auto-bypasses when SUPABASE_URL is unset locally)
+    if (window.LocalReaderAuth && typeof window.LocalReaderAuth.init === "function") {
+      window.LocalReaderAuth.onChange((authInfo) => {
+        if (authInfo.enabled && !authInfo.approved && engine.state !== "idle") {
+          engine.stop(true);
+        }
+      });
+      await window.LocalReaderAuth.init();
+    }
+
     await fetchOnlineVoices();
     renderWaveformFrame(0);
     registerServiceWorker();
@@ -849,10 +860,35 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
 
     showToast(`Extracting text from ${file.name}...`, "info");
     try {
-      const res = await fetch("/api/extract", {
+      const authHeaders =
+        window.LocalReaderAuth && typeof window.LocalReaderAuth.getAuthHeaders === "function"
+          ? await window.LocalReaderAuth.getAuthHeaders()
+          : {};
+      let res = await fetch("/api/extract", {
         method: "POST",
+        headers: authHeaders,
         body: formData,
       });
+      if (
+        res.status === 401 &&
+        window.LocalReaderAuth &&
+        typeof window.LocalReaderAuth.refreshAccessToken === "function"
+      ) {
+        const fresh = await window.LocalReaderAuth.refreshAccessToken();
+        if (fresh) {
+          const retryForm = new FormData();
+          retryForm.append("file", file);
+          res = await fetch("/api/extract", {
+            method: "POST",
+            headers: { Authorization: `Bearer ${fresh}` },
+            body: retryForm,
+          });
+        }
+      }
+      if (res.status === 401 && window.LocalReaderAuth) {
+        window.LocalReaderAuth.handleUnauthorized("Please sign in with Google to upload documents.");
+        throw new Error("Please sign in with Google to upload documents.");
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.detail || `Failed to read ${file.name}`);
@@ -897,17 +933,43 @@ Need to read long documents on your iPhone 14 Pro Max? Tap "Connect Phone" in th
     showToast("Generating full verbatim MP3 audio...", "info");
 
     try {
-      const res = await fetch("/api/tts/export", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          text: state.text,
-          voice: state.voice,
-          speed: state.speed,
-          skip_markdown: state.skipMarkdown,
-          filename: `${baseName}.mp3`,
-        }),
+      const authHeaders =
+        window.LocalReaderAuth && typeof window.LocalReaderAuth.getAuthHeaders === "function"
+          ? await window.LocalReaderAuth.getAuthHeaders()
+          : {};
+      const payload = JSON.stringify({
+        text: state.text,
+        voice: state.voice,
+        speed: state.speed,
+        skip_markdown: state.skipMarkdown,
+        filename: `${baseName}.mp3`,
       });
+      let res = await fetch("/api/tts/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders },
+        body: payload,
+      });
+      if (
+        res.status === 401 &&
+        window.LocalReaderAuth &&
+        typeof window.LocalReaderAuth.refreshAccessToken === "function"
+      ) {
+        const fresh = await window.LocalReaderAuth.refreshAccessToken();
+        if (fresh) {
+          res = await fetch("/api/tts/export", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${fresh}`,
+            },
+            body: payload,
+          });
+        }
+      }
+      if (res.status === 401 && window.LocalReaderAuth) {
+        window.LocalReaderAuth.handleUnauthorized("Please sign in with Google to export MP3.");
+        throw new Error("Please sign in with Google to export MP3.");
+      }
 
       if (!res.ok) {
         let msg = `Export failed (HTTP ${res.status})`;

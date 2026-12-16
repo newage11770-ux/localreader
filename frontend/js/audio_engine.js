@@ -744,9 +744,14 @@
       }, timeoutMs);
 
       try {
-        const res = await fetch("/api/tts/chunk", {
+        const authHeaders =
+          global.LocalReaderAuth && typeof global.LocalReaderAuth.getAuthHeaders === "function"
+            ? await global.LocalReaderAuth.getAuthHeaders()
+            : {};
+
+        let res = await fetch("/api/tts/chunk", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...authHeaders },
           body: JSON.stringify({
             text,
             voice,
@@ -755,6 +760,31 @@
           }),
           signal: attemptCtrl.signal,
         });
+
+        // If JWT expired mid-listening, silently refresh once and retry immediately
+        if (
+          res.status === 401 &&
+          global.LocalReaderAuth &&
+          typeof global.LocalReaderAuth.refreshAccessToken === "function"
+        ) {
+          const freshToken = await global.LocalReaderAuth.refreshAccessToken();
+          if (freshToken) {
+            res = await fetch("/api/tts/chunk", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                Authorization: `Bearer ${freshToken}`,
+              },
+              body: JSON.stringify({
+                text,
+                voice,
+                rate: "+0%",
+                chunk_index: chunkId,
+              }),
+              signal: attemptCtrl.signal,
+            });
+          }
+        }
 
         if (!res.ok) {
           let detail = `HTTP ${res.status}`;
@@ -835,8 +865,8 @@
             if (cancelCtrl.signal.aborted || (err && err.name === "AbortError")) {
               throw err;
             }
-            // Don't burn retries on HTTP 429 rate limit
-            if (err && err.status === 429) {
+            // Don't burn retries on HTTP 401/403 auth or 429 rate limit
+            if (err && (err.status === 401 || err.status === 403 || err.status === 429)) {
               throw err;
             }
             lastErr = err;
@@ -1134,6 +1164,13 @@
             this.cb.onNeedsNativeAudio(true);
           }
           this._emitStatus("Audio ready — tap Play to hear on speaker", "info");
+        } else if (err && err.status === 401) {
+          this._emitStatus("Session expired — please sign in with Google", "error");
+          if (global.LocalReaderAuth && typeof global.LocalReaderAuth.handleUnauthorized === "function") {
+            global.LocalReaderAuth.handleUnauthorized(err.message);
+          }
+        } else if (err && err.status === 403) {
+          this._emitStatus(err.message || "Beta access required", "error");
         } else if (err && err.status === 429) {
           this._emitStatus(err.message || "Rate limit reached — please wait a moment", "error");
         } else if (err && (err.name === "TimeoutError" || err.status === 504)) {

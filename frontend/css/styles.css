@@ -1684,3 +1684,354 @@ button {
     font-size: 13px;
   }
 }
+
+/* ==================== GOOGLE AUTH GATE, ACCOUNT BAR & IN-APP GUARD ==================== */
+
+body.auth-locked {
+  overflow: hidden;
+}
+
+.btn-admin-pill {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: rgba(129, 140, 248, 0.14);
+  border: 1px solid rgba(129, 140, 248, 0.36);
+  color: #c7d2fe;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+}
+
+.btn-admin-pill:hover {
+  background: rgba(129, 140, 248, 0.24);
+  border-color: rgba(129, 140, 248, 0.56);
+  transform: translateY(-1px);
+}
+
+[data-theme="paper"] .btn-admin-pill {
+  color: #3730a3;
+  background: rgba(79, 70, 229, 0.1);
+  border-color: rgba(79, 70, 229, 0.3);
+}
+
+.account-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px 0 5px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  max-width: 290px;
+}
+
+.account-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--border-strong);
+}
+
+.account-initials {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--accent-primary-ink);
+  background: linear-gradient(135deg, var(--accent-amber-bright), var(--accent-indigo));
+}
+
+.account-email {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 145px;
+}
+
+.account-link-btn {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-indigo);
+  text-decoration: none;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: rgba(129, 140, 248, 0.14);
+}
+
+.account-signout-btn {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--bg-surface-hover);
+  border: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.account-signout-btn:hover {
+  border-color: var(--border-strong);
+  background: rgba(239, 68, 68, 0.14);
+}
+
+.auth-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 140;
+  background:
+    radial-gradient(65% 45% at 50% -8%, rgba(129, 140, 248, 0.2), transparent 70%),
+    radial-gradient(45% 40% at 85% 20%, rgba(245, 158, 11, 0.12), transparent 70%),
+    rgba(9, 11, 16, 0.96);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(20px, env(safe-area-inset-top)) 18px max(20px, env(safe-area-inset-bottom));
+  overflow-y: auto;
+  animation: fadeIn 0.18s ease-out;
+}
+
+.auth-shell {
+  width: min(420px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.inapp-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 16px;
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(251, 191, 36, 0.45);
+  color: #fef3c7;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+}
+
+.inapp-banner-icon {
+  color: #fbbf24;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.inapp-banner-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #fde68a;
+  margin-bottom: 4px;
+}
+
+.inapp-banner-body p {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.48;
+  color: #fef3c7;
+}
+
+.btn-inapp-copy {
+  height: 34px;
+  padding: 0 14px;
+  font-size: 12.5px;
+  border-radius: 9px;
+}
+
+.auth-card {
+  width: 100%;
+  border-radius: 24px;
+  padding: 32px 26px;
+  background: rgba(19, 23, 34, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 28px 72px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.05) inset;
+  text-align: center;
+}
+
+.auth-brand-row {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-bottom: 18px;
+  text-align: left;
+}
+
+.auth-brand-mark {
+  width: 44px;
+  height: 44px;
+  border-radius: 13px;
+}
+
+.auth-brand-title {
+  margin: 0;
+  font-family: "Plus Jakarta Sans", "Inter", sans-serif;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.025em;
+  color: #f8fafc;
+}
+
+.auth-brand-sub {
+  display: block;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: #94a3b8;
+  margin-top: 2px;
+}
+
+.auth-pitch {
+  margin: 0 0 24px;
+  font-size: 15.5px;
+  line-height: 1.5;
+  color: #cbd5e1;
+}
+
+.auth-error {
+  margin-bottom: 16px;
+  padding: 11px 13px;
+  border-radius: 12px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.42);
+  color: #fecaca;
+  font-size: 13px;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.btn-google {
+  width: 100%;
+  height: 50px;
+  padding: 0 18px;
+  border-radius: 14px;
+  background: #ffffff;
+  color: #111827;
+  font-size: 15px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+  transition: transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
+}
+
+.btn-google:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.42);
+}
+
+.btn-google:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.btn-google:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
+.auth-meta-note {
+  margin-top: 16px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+
+.auth-spinner-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 11px;
+  font-size: 14px;
+  color: #cbd5e1;
+  padding: 8px 0 4px;
+}
+
+.auth-spinner {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border: 2.5px solid rgba(251, 191, 36, 0.25);
+  border-top-color: #fbbf24;
+  animation: spin 0.8s linear infinite;
+}
+
+.waitlist-badge {
+  display: inline-block;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  margin-bottom: 14px;
+}
+
+.waitlist-heading {
+  margin: 0 0 12px;
+  font-family: "Plus Jakarta Sans", "Inter", sans-serif;
+  font-size: 20px;
+  line-height: 1.3;
+  color: #f8fafc;
+}
+
+.waitlist-desc {
+  margin: 0 0 22px;
+  font-size: 14px;
+  line-height: 1.55;
+  color: #cbd5e1;
+}
+
+.waitlist-desc strong {
+  color: #fbbf24;
+  word-break: break-word;
+}
+
+.waitlist-signout-btn {
+  width: 100%;
+  height: 44px;
+  justify-content: center;
+}
+
+@media (max-width: 860px) {
+  .header-actions .btn-admin-pill {
+    width: auto;
+    height: 38px;
+    padding: 0 10px;
+    font-size: 12px;
+    flex-shrink: 0;
+  }
+
+  .account-pill {
+    width: 100%;
+    max-width: none;
+    height: 42px;
+    justify-content: space-between;
+    padding: 0 10px 0 8px;
+  }
+
+  .account-email {
+    flex: 1;
+    max-width: none;
+    text-align: left;
+  }
+}

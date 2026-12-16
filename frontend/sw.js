@@ -1,12 +1,13 @@
-const CACHE_NAME = "localreader-shell-v6";
+const CACHE_NAME = "localreader-shell-v7";
 const SHELL_ASSETS = [
   "/",
   "/manifest.json",
-  "/css/styles.css?v=5",
-  "/js/markdown_cleaner.js?v=5",
-  "/js/chunker.js?v=5",
-  "/js/audio_engine.js?v=5",
-  "/js/app.js?v=5",
+  "/css/styles.css?v=6",
+  "/js/auth.js?v=6",
+  "/js/markdown_cleaner.js?v=6",
+  "/js/chunker.js?v=6",
+  "/js/audio_engine.js?v=6",
+  "/js/app.js?v=6",
   "/icons/apple-touch-icon.png",
   "/icons/icon-192.png",
   "/icons/icon-512.png",
@@ -29,11 +30,32 @@ self.addEventListener("activate", (event) => {
   self.clients.claim();
 });
 
+function isOAuthOrAuthSensitiveUrl(url) {
+  if (url.origin !== self.location.origin) return true;
+  if (url.pathname.startsWith("/api/")) return true;
+  if (url.pathname === "/admin" || url.pathname.startsWith("/admin/")) return true;
+  if (
+    url.searchParams.has("code") ||
+    url.searchParams.has("error") ||
+    url.searchParams.has("error_description") ||
+    url.searchParams.has("access_token") ||
+    url.searchParams.has("refresh_token") ||
+    (url.hash && /access_token=|refresh_token=|error_description=/.test(url.hash))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 self.addEventListener("fetch", (event) => {
-  const url = new URL(event.request.url);
-  if (event.request.method !== "GET" || url.pathname.startsWith("/api/")) {
+  if (event.request.method !== "GET") {
     return;
   }
+  const url = new URL(event.request.url);
+  if (isOAuthOrAuthSensitiveUrl(url)) {
+    return;
+  }
+
   event.respondWith(
     fetch(event.request)
       .then((res) => {
